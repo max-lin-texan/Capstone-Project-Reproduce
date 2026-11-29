@@ -14,6 +14,10 @@ from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
 from sklearn.metrics import calinski_harabasz_score, davies_bouldin_score, silhouette_score
 from sklearn.preprocessing import StandardScaler
+from .hospitals import patient_hospital_names
+
+
+from .heatmap_colors import NONNEGATIVE_HEATMAP
 
 PROJECT_DIR = Path(__file__).resolve().parents[2]
 RESULTS_ROOT = PROJECT_DIR / "results"
@@ -226,7 +230,8 @@ def main() -> None:
                 }
             )
 
-    for cohort in [f"hospital_{index}" for index in range(1, 11)]:
+    hospital_cohorts = patient_hospital_names(args.results_root)
+    for cohort in hospital_cohorts:
         rows = filtered[filtered["cohort"] == cohort]
         if len(rows) != 1:
             raise ValueError(f"Expected exactly one selected row for {cohort}, found {len(rows)}")
@@ -237,7 +242,7 @@ def main() -> None:
     pd.DataFrame(size_rows).to_csv(overall_output / "hospital_cluster_sizes.csv", index=False, float_format="%.6f")
     pd.DataFrame(alignment_rows).to_csv(overall_output / "overall_vs_hospital_profile_alignment.csv", index=False, float_format="%.6f")
 
-    ordered_profiles = ["overall"] + [f"hospital_{index}" for index in range(1, 11)]
+    ordered_profiles = ["overall", *hospital_cohorts]
     profile_matrix = np.vstack([profile_matrices[name] for name in ordered_profiles])
     profile_matrix = np.nan_to_num(profile_matrix, nan=0.0)
     cluster_names = [
@@ -248,8 +253,8 @@ def main() -> None:
     ]
 
     similarity = abs_cosine(profile_matrix, profile_matrix)
-    figure, axis = plt.subplots(figsize=(15, 12))
-    image = axis.imshow(similarity, vmin=0, vmax=1, cmap="viridis")
+    figure, axis = plt.subplots(figsize=(max(15, len(cluster_names) * 0.19), max(12, len(cluster_names) * 0.16)))
+    image = axis.imshow(similarity, vmin=0, vmax=1, cmap=NONNEGATIVE_HEATMAP)
     axis.set_xticks(range(len(cluster_names)))
     axis.set_yticks(range(len(cluster_names)))
     axis.set_xticklabels(cluster_names, rotation=90, fontsize=7)
@@ -264,7 +269,7 @@ def main() -> None:
 
     sizes = pd.DataFrame(size_rows)
     pivot = sizes.pivot(index="cohort", columns="cluster", values="patient_fraction").reindex(ordered_profiles)
-    figure, axis = plt.subplots(figsize=(12, 6))
+    figure, axis = plt.subplots(figsize=(max(12, 0.45 * len(ordered_profiles)), 6))
     pivot.plot(kind="bar", stacked=True, ax=axis, width=0.8)
     axis.set_ylabel("Patient fraction")
     axis.set_xlabel("Cohort")

@@ -12,11 +12,15 @@ wheels/
 # Local data and results
 data/
 results/
+/results_old/
+/previous_candidates/
 docs/
 
 # SLURM files
 *.sbatch
+!/scripts/rerun_*.sbatch
 *.out
 
 # Other
 secret.md
+/archive/

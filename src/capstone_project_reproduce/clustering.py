@@ -9,6 +9,7 @@ eleven features. ``--hospital hospital_1`` fits one mapped hospital.
 """
 
 import argparse
+import json
 from pathlib import Path
 
 import matplotlib
@@ -19,15 +20,30 @@ import numpy as np
 import pandas as pd
 from statsmodels.nonparametric.smoothers_lowess import lowess
 
-from data_preprocessing import (
-    DECIMAL_PLACES,
-    FEATURES,
-    N_HOURS,
-    NEW_FEATURES,
-    imputed_is_current,
-    imputed_table_path,
-)
-from hospitals import cohort_name, subset_stays
+if __package__:
+    from .data_preprocessing import (
+        DECIMAL_PLACES,
+        FEATURES,
+        file_revision,
+        N_HOURS,
+        NEW_FEATURES,
+        imputed_is_current,
+        imputed_table_path,
+    )
+    from .hospitals import MAP_PATH, PATIENT_PATH, cohort_name, subset_stays
+    from .plot_style import LINE_BLUE, LINE_STYLES
+else:
+    from data_preprocessing import (
+        DECIMAL_PLACES,
+        FEATURES,
+        file_revision,
+        N_HOURS,
+        NEW_FEATURES,
+        imputed_is_current,
+        imputed_table_path,
+    )
+    from hospitals import MAP_PATH, PATIENT_PATH, cohort_name, subset_stays
+    from plot_style import LINE_BLUE, LINE_STYLES
 
 PROJECT_DIR = Path(__file__).resolve().parents[2]
 ORGANS = ("liver", "kidney", "lung")
@@ -356,7 +372,8 @@ def plot_centroids(centroids: np.ndarray, path: Path, features: list[str] | None
             axis.plot(
                 grid,
                 mean,
-                color=COLORS[name],
+                color=LINE_BLUE,
+                linestyle=LINE_STYLES[cluster],
                 marker=MARKERS[name],
                 markevery=4,
                 label=name,
@@ -424,7 +441,17 @@ def run(
     features = list(NEW_FEATURES if new else FEATURES)
     if results_dir is None:
         results_dir = clustering_results_dir(new=new, hospital=hospital)
-    if clustering_complete(results_dir):
+    if path is None:
+        path = imputed_table_path("mean", new=new)
+        if not imputed_is_current(path, new=new, require_provenance=True):
+            raise ValueError(f"Regenerate {path.name} with data_preprocessing before soft clustering")
+    dependencies = {path, imputed_table_path("mean"), Path(__file__)}
+    if hospital is not None:
+        dependencies.update((MAP_PATH, PATIENT_PATH))
+    provenance = {"files": {str(item): file_revision(item) for item in dependencies}, "epochs": epochs}
+    manifest = results_dir / "input_provenance.json"
+    if (clustering_complete(results_dir) and manifest.is_file()
+            and json.loads(manifest.read_text()) == provenance):
         print(f"reusing {results_dir}")
         return None
     results_dir.mkdir(parents=True, exist_ok=True)
@@ -436,6 +463,7 @@ def run(
     save_centroids(centroids, results_dir / "centroids.csv", features)
     save_labels(ids, labels, results_dir / "icd_labels.csv")
     plot_centroids(centroids, results_dir / "figure2.png", features)
+    manifest.write_text(json.dumps(provenance, indent=2) + "\n")
     print(f"Results saved to {results_dir}")
     return centroids
 

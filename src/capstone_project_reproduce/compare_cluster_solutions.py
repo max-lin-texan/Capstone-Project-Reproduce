@@ -15,6 +15,8 @@ import numpy as np
 import pandas as pd
 from sklearn.metrics import adjusted_mutual_info_score, adjusted_rand_score
 
+from .heatmap_colors import NONNEGATIVE_HEATMAP, SIGNED_HEATMAP, profile_heatmap
+
 PROJECT_DIR = Path(__file__).resolve().parents[2]
 RESULTS_ROOT = PROJECT_DIR / "results"
 MODEL_NAME = "nncpd_last_rank9"
@@ -177,7 +179,7 @@ def plot_alignment(profile_frame: pd.DataFrame, overlap_frame: pd.DataFrame, pat
         profile_matrix = profile.pivot(
             index="k2_cluster", columns="k4_cluster", values="profile_cosine_similarity"
         )
-        image = axes[0, column].imshow(profile_matrix.to_numpy(float), vmin=-1, vmax=1, cmap="coolwarm")
+        image = axes[0, column].imshow(profile_matrix.to_numpy(float), vmin=-1, vmax=1, cmap=SIGNED_HEATMAP)
         axes[0, column].set_title(f"{method.upper()} profile cosine")
         axes[0, column].set_xlabel("k=4 cluster")
         axes[0, column].set_ylabel("k=2 cluster")
@@ -193,7 +195,7 @@ def plot_alignment(profile_frame: pd.DataFrame, overlap_frame: pd.DataFrame, pat
         overlap_matrix = overlap.pivot(
             index="k2_cluster", columns="k4_cluster", values="fraction_within_k2_cluster"
         )
-        axes[1, column].imshow(overlap_matrix.to_numpy(float), vmin=0, vmax=1, cmap="Blues")
+        axes[1, column].imshow(overlap_matrix.to_numpy(float), vmin=0, vmax=1, cmap=NONNEGATIVE_HEATMAP)
         axes[1, column].set_title(f"{method.upper()} assignment overlap")
         axes[1, column].set_xlabel("k=4 cluster")
         axes[1, column].set_ylabel("k=2 cluster")
@@ -262,6 +264,7 @@ def plot_sizes(sizes: pd.DataFrame, path: Path) -> None:
         axis.set_title(method.upper())
         axis.set_ylabel("Patients (%)")
         axis.tick_params(axis="x", rotation=45)
+        axis.set_ylim(0, max(100, subset["patient_fraction"].max() * 110))
         for bar, value in zip(bars, subset["patient_fraction"] * 100):
             axis.text(bar.get_x() + bar.get_width() / 2, value, f"{value:.1f}%", ha="center", va="bottom", fontsize=8)
     figure.suptitle("Cluster size comparison")
@@ -291,7 +294,7 @@ def plot_profiles(profiles: pd.DataFrame, path: Path) -> None:
             image = axes[row, column].imshow(
                 pivot.to_numpy(float),
                 aspect="auto",
-                cmap="coolwarm",
+                cmap=profile_heatmap(maximum),
                 vmin=-maximum,
                 vmax=maximum,
             )
@@ -309,8 +312,10 @@ def plot_profiles(profiles: pd.DataFrame, path: Path) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--results-root", type=Path, default=RESULTS_ROOT)
+    parser.add_argument("--model-name", default=MODEL_NAME)
+    parser.add_argument("--output-root", type=Path, default=None, help="Directory containing patient clustering models.")
     args = parser.parse_args()
-    model_root = args.results_root / "patient_clustering" / MODEL_NAME
+    model_root = (args.output_root or args.results_root / "patient_clustering") / args.model_name
     output = model_root / "solution_comparison"
     output.mkdir(parents=True, exist_ok=True)
 

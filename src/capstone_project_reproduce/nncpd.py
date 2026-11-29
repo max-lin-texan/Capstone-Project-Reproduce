@@ -8,6 +8,7 @@ Fits are not comparable to cpd.py because the data are not centered.
 """
 
 import argparse
+import json
 import logging
 from pathlib import Path
 
@@ -17,22 +18,44 @@ import pyttb as ttb
 from pyttb.gcp import handles
 from pyttb.gcp.optimizers import LBFGSB
 
-from cpd import (
-    RANKS,
-    RESULTS_ROOT,
-    SEEDS,
-    arrange_tensor,
-    decomposition_complete,
-    load_hourly,
-    plot_factor_figures,
-    plot_fit,
-    prepare_imputed,
-    reconstruction_diagnostics,
-    save_factors,
-    temporal_diagnostics,
-)
-from hospitals import cohort_name, subset_stays
-from data_preprocessing import DECIMAL_PLACES, FEATURES, NEW_FEATURES
+if __package__:
+    from .cpd import (
+        RANKS,
+        RESULTS_ROOT,
+        SEEDS,
+        arrange_tensor,
+        decomposition_complete,
+        decomposition_provenance,
+        load_hourly,
+        plot_factor_figures,
+        plot_fit,
+        prepare_imputed,
+        reconstruction_diagnostics,
+        save_factors,
+        summarize_starts,
+        temporal_diagnostics,
+    )
+    from .hospitals import PATIENT_MAP_PATH, cohort_name, subset_stays
+    from .data_preprocessing import DECIMAL_PLACES, FEATURES, NEW_FEATURES
+else:
+    from cpd import (
+        RANKS,
+        RESULTS_ROOT,
+        SEEDS,
+        arrange_tensor,
+        decomposition_complete,
+        decomposition_provenance,
+        load_hourly,
+        plot_factor_figures,
+        plot_fit,
+        prepare_imputed,
+        reconstruction_diagnostics,
+        save_factors,
+        summarize_starts,
+        temporal_diagnostics,
+    )
+    from hospitals import PATIENT_MAP_PATH, cohort_name, subset_stays
+    from data_preprocessing import DECIMAL_PLACES, FEATURES, NEW_FEATURES
 
 # pyttb logs a harmless factor-matrix layout warning on every iteration.
 logging.getLogger().setLevel(logging.ERROR)
@@ -42,7 +65,7 @@ def nncpd_results_dir(how: str, new: bool = False, hospital: str | None = None) 
     if how not in {"mean", "median", "last"}:
         raise ValueError("how must be 'mean', 'median', or 'last'")
     panel = "feature_11" if new else "feature_7"
-    return RESULTS_ROOT / "cpd&nncpd" / panel / cohort_name(hospital) / f"nncpd_{how}"
+    return RESULTS_ROOT / "cpd&nncpd" / panel / cohort_name(hospital, PATIENT_MAP_PATH) / f"nncpd_{how}"
 
 
 CLIP_PCT = (1, 99)
@@ -78,10 +101,10 @@ def fit_of(tensor: ttb.tensor, model: ttb.ktensor) -> float:
 
 
 def fit_nncp(
-    tensor: ttb.tensor, rank: int
+    tensor: ttb.tensor, rank: int, start_diagnostics: list | None = None
 ) -> tuple[tuple[ttb.ktensor, float, int], list[float]]:
     """Fit non-negative CP from several random starts and keep the best fit."""
-    best, fits = None, []
+    best, fits, starts = None, [], []
     for seed in SEEDS:
         np.random.seed(seed)
         model, _, _ = ttb.gcp_opt(
@@ -93,8 +116,12 @@ def fit_nncp(
         )
         fit = float(fit_of(tensor, model))
         fits.append(fit)
+        if start_diagnostics is not None:
+            starts.append((seed, fit, model))
         if best is None or fit > best[1]:
             best = (model, fit, seed)
+    if start_diagnostics is not None:
+        start_diagnostics.extend(summarize_starts(rank, starts, best[0]))
     model = best[0].normalize(sort=True)
     return (model, best[1], best[2]), fits
 
@@ -106,18 +133,19 @@ def run_nncpd(
     new: bool = False,
     hospital: str | None = None,
 ) -> pd.DataFrame:
-    """Fit ranks 1-10 and save factors, the fit summary, and the plot."""
+    """Fit ranks 1–15 and save factors, the fit summary, and the plot."""
     features = list(NEW_FEATURES if new else FEATURES)
     if results_dir is None:
         results_dir = nncpd_results_dir(how, new=new, hospital=hospital)
-    if decomposition_complete(results_dir):
-        print(f"reusing {results_dir}")
-        return pd.read_csv(results_dir / "fit_summary.csv")
     if path is None:
         path = prepare_imputed(how, new=new)
+    provenance = decomposition_provenance(path, hospital, Path(__file__))
+    if decomposition_complete(results_dir, provenance):
+        print(f"reusing {results_dir}")
+        return pd.read_csv(results_dir / "fit_summary.csv")
     results_dir.mkdir(parents=True, exist_ok=True)
-    print(f"aggregation={how} cohort={cohort_name(hospital)}")
-    frame = subset_stays(load_hourly(path, features), hospital)
+    print(f"aggregation={how} cohort={cohort_name(hospital, PATIENT_MAP_PATH)}")
+    frame = subset_stays(load_hourly(path, features), hospital, PATIENT_MAP_PATH)
     ids, array = build_tensor(frame, features)
     tensor = ttb.tensor(array)
     temporal = temporal_diagnostics(array)
@@ -127,8 +155,9 @@ def run_nncpd(
     print(f"Temporal variation ratio: {temporal['temporal_variation_ratio']:.4%}")
 
     rows = []
+    starts = []
     for rank in RANKS:
-        (model, fit, seed), fits = fit_nncp(tensor, rank)
+        (model, fit, seed), fits = fit_nncp(tensor, rank, starts)
         save_factors(model, rank, ids, results_dir, features)
         diagnostics = reconstruction_diagnostics(array, model)
         rows.append(
@@ -160,6 +189,10 @@ def run_nncpd(
         title=f"Non-negative CP fit vs rank (best of {len(SEEDS)} starts)",
     )
     plot_factor_figures(results_dir)
+    pd.DataFrame(starts).to_csv(results_dir / "random_starts.csv", index=False)
+    if provenance != decomposition_provenance(path, hospital, Path(__file__)):
+        raise RuntimeError("Model inputs changed during fitting")
+    (results_dir / "input_provenance.json").write_text(json.dumps(provenance, indent=2) + "\n")
     print(f"Results saved to {results_dir}")
     return summary
 

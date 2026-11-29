@@ -24,6 +24,10 @@ from sklearn.metrics import (
 )
 from sklearn.preprocessing import StandardScaler
 
+from .pca_3d import plot_pca_3d_panels
+from .plot_style import LINE_BLUE, LINE_STYLES
+from .heatmap_colors import profile_heatmap
+
 PROJECT_DIR = Path(__file__).resolve().parents[2]
 RESULTS_ROOT = PROJECT_DIR / "results"
 MODEL_SELECTION_ROOT_NAME = "model_selection"
@@ -134,7 +138,7 @@ def evaluate_labels(values: np.ndarray, labels: np.ndarray) -> dict[str, float |
 def choose_recommended_k(metrics: pd.DataFrame) -> dict[str, int]:
     """Choose a provisional k using silhouette among non-tiny solutions."""
     recommendations: dict[str, int] = {}
-    for method, group in metrics.groupby("clustering_method"):
+    for index, (method, group) in enumerate(metrics.groupby("clustering_method")):
         eligible = group[~group["has_small_cluster"]]
         if eligible.empty:
             eligible = group
@@ -155,8 +159,8 @@ def plot_metrics(metrics: pd.DataFrame, path: Path) -> None:
         ("davies_bouldin_score", "Davies-Bouldin score", "lower is better"),
     ]
     for axis, (column, title, direction) in zip(axes, definitions):
-        for method, group in metrics.groupby("clustering_method"):
-            axis.plot(group["cluster_count"], group[column], marker="o", label=method)
+        for index, (method, group) in enumerate(metrics.groupby("clustering_method")):
+            axis.plot(group["cluster_count"], group[column], color=LINE_BLUE, linestyle=LINE_STYLES[index % len(LINE_STYLES)], marker="o", label=method)
         axis.set_title(title)
         axis.set_xlabel("Number of clusters (k)")
         axis.set_ylabel(direction)
@@ -180,7 +184,7 @@ def plot_cluster_sizes(
         axis.bar([f"C{i + 1}" for i in counts.index], counts / len(labels) * 100)
         axis.set_title(f"{method}, k={cluster_count}")
         axis.set_ylabel("Patients (%)")
-        axis.set_ylim(0, 100)
+        axis.set_ylim(0, max(100, counts.max() / len(labels) * 110))
         for index, value in enumerate(counts / len(labels) * 100):
             axis.text(index, value, f"{value:.1f}%", ha="center", va="bottom", fontsize=9)
     figure.suptitle(title)
@@ -226,6 +230,15 @@ def plot_pca_clusters(
     figure.tight_layout()
     figure.savefig(path, dpi=150)
     plt.close(figure)
+    if min(values.shape) >= 3:
+        plot_pca_3d_panels(
+            [(f"{method}, k={k}", values, labels + 1)
+             for method, (k, labels) in labels_by_method.items()],
+            lambda cluster: CLUSTER_COLORS[cluster - 1], title,
+            path.with_stem(path.stem + "_3d"), path.with_stem(path.stem + "_density_3d"),
+            scatter_size=8, scatter_alpha=.9,
+        )
+
 
 
 def plot_cluster_profiles(profiles: pd.DataFrame, path: Path) -> None:
@@ -235,7 +248,7 @@ def plot_cluster_profiles(profiles: pd.DataFrame, path: Path) -> None:
     for axis, method in zip(axes[0], methods):
         subset = profiles[profiles["clustering_method"].eq(method)]
         pivot = subset.pivot(index="cluster", columns="component", values="mean_standardized_score")
-        image = axis.imshow(pivot.to_numpy(float), aspect="auto", cmap="coolwarm", vmin=-2, vmax=2)
+        image = axis.imshow(pivot.to_numpy(float), aspect="auto", cmap=profile_heatmap(2), vmin=-2, vmax=2)
         axis.set_title(method)
         axis.set_xticks(range(len(pivot.columns)))
         axis.set_xticklabels(pivot.columns, rotation=90)

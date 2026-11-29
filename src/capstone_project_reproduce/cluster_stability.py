@@ -14,6 +14,8 @@ from sklearn.cluster import KMeans
 from sklearn.metrics import adjusted_mutual_info_score, adjusted_rand_score
 from sklearn.preprocessing import StandardScaler
 
+from .heatmap_colors import SIGNED_HEATMAP
+
 PROJECT_DIR = Path(__file__).resolve().parents[2]
 RESULTS_ROOT = PROJECT_DIR / "results"
 DEFAULT_SEEDS = (42, 43, 44, 45, 46)
@@ -211,7 +213,7 @@ def plot_pairwise_metrics(pairwise: pd.DataFrame, path: Path, title: str) -> Non
         ami.loc[row["seed_a"], row["seed_b"]] = ami.loc[row["seed_b"], row["seed_a"]] = row["adjusted_mutual_info"]
 
     for axis, matrix, metric in ((axes[0], ari, "ARI"), (axes[1], ami, "AMI")):
-        image = axis.imshow(matrix.to_numpy(float), vmin=0, vmax=1, cmap="viridis")
+        image = axis.imshow(matrix.to_numpy(float), vmin=-1, vmax=1, cmap=SIGNED_HEATMAP)
         axis.set_xticks(range(size))
         axis.set_yticks(range(size))
         axis.set_xticklabels(seeds)

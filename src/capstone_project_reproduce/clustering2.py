@@ -1,35 +1,45 @@
-"""Run a multi-method patient-factor clustering analysis.
-
-This program compares K-means, hierarchical clustering, GMM, spectral
-clustering, and HDBSCAN for the primary overall CPD/NNCPD models.  It
-does not use silhouette, Calinski-Harabasz, or Davies-Bouldin scores.
-"""
+"""Run K-means and hierarchical patient-factor clustering for the primary overall models."""
 
 import argparse
 from itertools import combinations
 from pathlib import Path
+from shutil import rmtree
 
 import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from matplotlib.colors import to_rgba
+from matplotlib.collections import PolyCollection
+from matplotlib.colors import to_rgb
 from matplotlib.patches import Patch
+from scipy.ndimage import gaussian_filter
 import numpy as np
 import pandas as pd
+from scipy.cluster.hierarchy import dendrogram, fcluster, leaves_list, linkage
+from scipy.spatial.distance import pdist, squareform
 from scipy.optimize import linear_sum_assignment
-from scipy.ndimage import gaussian_filter
-from sklearn.cluster import (
-    AgglomerativeClustering,
-    HDBSCAN,
-    KMeans,
-    SpectralClustering,
-)
+from sklearn import config_context
+from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
-from sklearn.metrics import adjusted_mutual_info_score, adjusted_rand_score
-from sklearn.mixture import GaussianMixture
+from sklearn.metrics import (
+    adjusted_mutual_info_score,
+    adjusted_rand_score,
+    calinski_harabasz_score,
+    davies_bouldin_score,
+    silhouette_score,
+)
 from sklearn.preprocessing import StandardScaler
 
+
+from .clustering_repeats import SEEDS
+from .pca_3d import (
+    DENSITY_GRID_SIZE, DENSITY_PAD, DENSITY_SIGMA, DENSITY_TRUNCATE,
+    SCATTER_ALPHA, SCATTER_SIZE, plot_pca_3d_panels,
+)
+from .plot_style import LINE_BLUE
+from .hospitals import patient_hospital_names
+
+from .heatmap_colors import NONNEGATIVE_HEATMAP, SIGNED_HEATMAP, profile_heatmap
 
 PROJECT_DIR = Path(__file__).resolve().parents[2]
 RESULTS_ROOT = PROJECT_DIR / "results"
@@ -37,12 +47,15 @@ OUTPUT_ROOT = RESULTS_ROOT / "patient_clustering2"
 COLORS = [
     "#08519C",
     "#CB181D",
-    "#238B45",
+    "#32CD32",
     "#D94801",
     "#54278F",
     "#8C6D31",
+    "#007A78",
+    "#A62072",
+    "#586900",
+    "#505050",
 ]
-
 
 def cluster_color(cluster: int) -> str:
     if cluster == -1:
@@ -134,8 +147,7 @@ def load_overall_scaler_and_aligned_hospital(
     ])
 
     aligned_hospitals: dict[str, np.ndarray] = {}
-    for hospital_number in range(1, 11):
-        cohort = f"hospital_{hospital_number}"
+    for cohort in patient_hospital_names(results_root):
         rows = selection[selection["cohort"].eq(cohort)]
         if len(rows) != 1:
             raise ValueError(
@@ -210,65 +222,11 @@ def load_overall_scaler_and_aligned_hospital(
             aligned[:, reference_component] = (
                 sign * raw_hospital[:, candidate_component] - scaler.mean_[reference_component]
             ) / scaler.scale_[reference_component]
-        if not np.isfinite(aligned).all():
-            raise ValueError(f"Could not align all components for {cohort}")
+        if not len(reference_indices) or not np.isfinite(aligned[:, reference_indices]).all():
+            raise ValueError(f"Could not align components for {cohort}")
         aligned_hospitals[cohort] = aligned
 
     return overall_ids, scaler, overall_components, aligned_hospitals
-
-
-def fit_fixed_k(
-    values: np.ndarray,
-    method: str,
-    cluster_count: int,
-    seed: int,
-    spectral_neighbors: int,
-) -> np.ndarray:
-    if method == "kmeans":
-        estimator = KMeans(
-            n_clusters=cluster_count,
-            n_init=20,
-            random_state=seed,
-        )
-    elif method == "hierarchical":
-        estimator = AgglomerativeClustering(
-            n_clusters=cluster_count,
-            linkage="ward",
-        )
-    elif method == "gmm":
-        estimator = GaussianMixture(
-            n_components=cluster_count,
-            covariance_type="full",
-            n_init=5,
-            reg_covar=1e-6,
-            random_state=seed,
-        )
-    elif method == "spectral":
-        estimator = SpectralClustering(
-            n_clusters=cluster_count,
-            affinity="nearest_neighbors",
-            n_neighbors=spectral_neighbors,
-            assign_labels="kmeans",
-            random_state=seed,
-            n_jobs=-1,
-        )
-    else:
-        raise ValueError(f"Unknown fixed-K method: {method}")
-    return estimator.fit_predict(values) + 1
-
-
-def fit_hdbscan(
-    values: np.ndarray,
-    min_cluster_size: int,
-    min_samples: int | None,
-) -> np.ndarray:
-    estimator = HDBSCAN(
-        min_cluster_size=min_cluster_size,
-        min_samples=min_samples,
-        metric="euclidean",
-    )
-    labels = estimator.fit_predict(values)
-    return np.where(labels == -1, -1, labels + 1)
 
 
 def cluster_sizes(
@@ -372,8 +330,8 @@ def plot_pca(
         axis.scatter(
             projection[mask, 0],
             projection[mask, 1],
-            s=8,
-            alpha=0.72,
+            s=SCATTER_SIZE,
+            alpha=SCATTER_ALPHA,
             label=label,
             color=color,
         )
@@ -394,6 +352,34 @@ def plot_pca(
         path.with_name("pca_density.png"),
     )
 
+    if min(values.shape) >= 3:
+        plot_pca_3d_panels(
+            [("", values, labels)], cluster_color, title,
+            path.with_name("pca_embedding_3d.png"), path.with_name("pca_density_3d.png"),
+        )
+
+
+def clip_density_triangle(
+    polygon: list[tuple[float, float, float]],
+    level: float,
+    *,
+    above: bool,
+) -> list[tuple[float, float, float]]:
+    clipped = []
+    for start, end in zip(polygon, polygon[1:] + polygon[:1]):
+        start_inside = start[2] >= level if above else start[2] <= level
+        end_inside = end[2] >= level if above else end[2] <= level
+        if start_inside:
+            clipped.append(start)
+        if start_inside != end_inside:
+            fraction = (level - start[2]) / (end[2] - start[2])
+            clipped.append((
+                start[0] + fraction * (end[0] - start[0]),
+                start[1] + fraction * (end[1] - start[1]),
+                level,
+            ))
+    return clipped
+
 
 def plot_pca_density(
     projection: np.ndarray,
@@ -401,65 +387,93 @@ def plot_pca_density(
     explained: np.ndarray,
     title: str,
     path: Path,
+    *,
+    sigma: float = DENSITY_SIGMA,
 ) -> None:
-    clusters = sorted(set(labels.tolist()))
-    x_min, x_max = projection[:, 0].min(), projection[:, 0].max()
-    y_min, y_max = projection[:, 1].min(), projection[:, 1].max()
-    x_pad = max((x_max - x_min) * 0.02, 1e-6)
-    y_pad = max((y_max - y_min) * 0.02, 1e-6)
-    x_edges = np.linspace(x_min - x_pad, x_max + x_pad, 201)
-    y_edges = np.linspace(y_min - y_pad, y_max + y_pad, 201)
+    clusters = np.unique(labels)
+    grid_size = DENSITY_GRID_SIZE
+    truncate = DENSITY_TRUNCATE
+    n_levels = 24
+    inner_log_scale = 3.506
+    outer_log_scale = 9.107
+    gamma = 1.2
+    max_alpha = 0.95
+
+    lower = projection.min(axis=0)
+    upper = projection.max(axis=0)
+    span = np.maximum(upper - lower, 1e-6)
+    xlim = (lower[0] - DENSITY_PAD * span[0], upper[0] + DENSITY_PAD * span[0])
+    ylim = (lower[1] - DENSITY_PAD * span[1], upper[1] + DENSITY_PAD * span[1])
+    x_edges = np.linspace(*xlim, grid_size + 1)
+    y_edges = np.linspace(*ylim, grid_size + 1)
+
     x_centers = (x_edges[:-1] + x_edges[1:]) / 2
     y_centers = (y_edges[:-1] + y_edges[1:]) / 2
-    densities = {
-        cluster: gaussian_filter(
-            np.histogram2d(
-                projection[labels == cluster, 0],
-                projection[labels == cluster, 1],
-                bins=(x_edges, y_edges),
-            )[0],
-            sigma=1.8,
-            mode="constant",
+
+    densities = []
+    for cluster in clusters:
+        points = projection[labels == cluster]
+        counts, _, _ = np.histogram2d(
+            points[:, 0], points[:, 1], bins=(x_edges, y_edges),
         )
-        for cluster in clusters
-    }
+        densities.append(
+            gaussian_filter(counts, sigma=sigma, truncate=truncate, mode="reflect")
+        )
+
+    cluster_densities = np.stack(densities, axis=0)
+    total_density = cluster_densities.sum(axis=0)
+    assert np.isclose(total_density.sum(), len(projection))
+
+    strength = np.log1p(outer_log_scale * np.log1p(inner_log_scale * total_density))
+    alpha = np.zeros_like(strength)
+    if strength.max() > 0:
+        alpha = max_alpha * (strength / strength.max()) ** gamma
+
+    levels = np.linspace(0, max_alpha, n_levels + 1)
+    palette = [to_rgb(cluster_color(cluster)) for cluster in clusters]
+    polygons = []
+    facecolors = []
+    # Split each cell along the same diagonal used by the HTML renderer.
+    for dx, dy in (((0, 1, 1), (0, 0, 1)), ((0, 1, 0), (0, 1, 1))):
+        corner_alpha = np.stack([
+            alpha[x:x + grid_size - 1, y:y + grid_size - 1]
+            for x, y in zip(dx, dy)
+        ])
+        corner_density = sum(
+            cluster_densities[:, x:x + grid_size - 1, y:y + grid_size - 1]
+            for x, y in zip(dx, dy)
+        )
+        dominant = corner_density.argmax(axis=0)
+        for i, j in np.argwhere(corner_alpha.max(axis=0) > 0):
+            values = corner_alpha[:, i, j]
+            first = np.searchsorted(levels, values.min(), side="right") - 1
+            last = min(n_levels - 1, np.searchsorted(levels, values.max(), side="right") - 1)
+            triangle = [
+                (x_centers[i + x], y_centers[j + y], value)
+                for x, y, value in zip(dx, dy, values)
+            ]
+            color = palette[dominant[i, j]]
+            for band in range(first, last + 1):
+                low, high = levels[band:band + 2]
+                polygon = clip_density_triangle(triangle, low, above=True)
+                polygon = clip_density_triangle(polygon, high, above=False)
+                if len(polygon) >= 3:
+                    polygons.append([(x, y) for x, y, _ in polygon])
+                    facecolors.append((*color, (low + high) / 2))
+
     figure, axis = plt.subplots(figsize=(8, 6), constrained_layout=True)
-    draw_order = sorted(
-        clusters,
-        key=lambda cluster: int(np.sum(labels == cluster)),
-        reverse=True,
-    )
-    for cluster in draw_order:
-        density = densities[cluster]
-        cluster_max = float(density.max())
-        relative_density = density / cluster_max
-        visible_density = relative_density.copy()
-        visible_density[visible_density < 0.10] = 0.0
-        alpha = 0.82 * np.power(visible_density, 0.8)
-        color = cluster_color(cluster)
-        rgba = np.empty((*density.T.shape, 4), dtype=float)
-        rgba[:, :, :3] = to_rgba(color)[:3]
-        rgba[:, :, 3] = alpha.T
-        axis.imshow(
-            rgba,
-            extent=(x_edges[0], x_edges[-1], y_edges[0], y_edges[-1]),
-            origin="lower",
-            interpolation="bilinear",
-            aspect="auto",
-        )
-        axis.contour(
-            x_centers,
-            y_centers,
-            relative_density.T,
-            levels=[0.12],
-            colors=[color],
-            linewidths=1.4,
-            alpha=0.95,
-        )
+    axis.add_collection(PolyCollection(
+        polygons,
+        facecolors=facecolors,
+        edgecolors="none",
+        antialiaseds=False,
+        zorder=2,
+    ))
 
     handles = [
         Patch(
             facecolor=cluster_color(cluster),
+            edgecolor="none",
             label="Noise" if cluster == -1 else f"Cluster {cluster}",
         )
         for cluster in clusters
@@ -467,16 +481,14 @@ def plot_pca_density(
     axis.set(
         xlabel=f"PCA 1 ({explained[0]:.1%})",
         ylabel=f"PCA 2 ({explained[1]:.1%})",
-        xlim=(x_edges[0], x_edges[-1]),
-        ylim=(y_edges[0], y_edges[-1]),
-        title=(
-            f"{title}: PCA cluster density\n"
-            f"(first 2 PCs explain {explained.sum():.1%}; opacity shows within-cluster density)"
-        ),
+        xlim=xlim,
+        ylim=ylim,
+        title=f"{title}\n(First 2 PCs explain {explained.sum():.1%} of variance)",
     )
-    axis.legend(handles=handles, loc="best", fontsize=8)
+    axis.legend(handles=handles, loc="upper right", fontsize=8)
+    axis.set_axisbelow(True)
     axis.grid(alpha=0.15)
-    figure.savefig(path, dpi=180)
+    figure.savefig(path, dpi=300, facecolor="white")
     plt.close(figure)
 
 
@@ -490,7 +502,7 @@ def plot_sizes(sizes: pd.DataFrame, title: str, path: Path) -> None:
         color=[cluster_color(int(cluster)) for cluster in plot["cluster"]],
     )
     axis.set(ylabel="Patients (%)", xlabel="Cluster", title=title)
-    axis.set_ylim(0, 100)
+    axis.set_ylim(0, max(100, plot["patient_fraction"].max() * 115))
     axis.grid(axis="y", alpha=0.2)
     for index, row in enumerate(plot.itertuples()):
         axis.text(
@@ -530,7 +542,7 @@ def plot_profile(profiles: pd.DataFrame, title: str, path: Path) -> None:
     image = axis.imshow(
         pivot.to_numpy(float),
         aspect="auto",
-        cmap="coolwarm",
+        cmap=profile_heatmap(2),
         vmin=-2,
         vmax=2,
     )
@@ -572,7 +584,7 @@ def plot_stability(pairwise: pd.DataFrame, title: str, path: Path) -> None:
 
     figure, axes = plt.subplots(1, 2, figsize=(12, 5), constrained_layout=True)
     for axis, matrix, metric in ((axes[0], ari, "ARI"), (axes[1], ami, "AMI")):
-        image = axis.imshow(matrix.to_numpy(float), vmin=0, vmax=1, cmap="viridis")
+        image = axis.imshow(matrix.to_numpy(float), vmin=-1, vmax=1, cmap=SIGNED_HEATMAP)
         axis.set_xticks(range(len(seeds)))
         axis.set_yticks(range(len(seeds)))
         axis.set_xticklabels(seeds)
@@ -593,9 +605,11 @@ def nearest_centroid_labels(
 ) -> np.ndarray:
     if len(centroids) == 0:
         return np.full(len(values), -1, dtype=int)
-    distances = (
-        (values[:, None, :] - centroids[None, :, :]) ** 2
-    ).sum(axis=2)
+    # Hospitals with a lower selected rank can be compared on matched components.
+    matched = np.isfinite(values).all(axis=0)
+    if not matched.any():
+        raise ValueError("No matched components for nearest-centroid assignment")
+    distances = ((values[:, None, matched] - centroids[None, :, matched]) ** 2).sum(axis=2)
     return np.asarray(cluster_ids, dtype=int)[distances.argmin(axis=1)]
 
 
@@ -604,7 +618,7 @@ def plot_hospital_cluster_proportion(
     title: str,
     path: Path,
 ) -> None:
-    cohorts = ["overall"] + [f"hospital_{index}" for index in range(1, 11)]
+    cohorts = proportion_table["cohort"].drop_duplicates().tolist()
     pivot = (
         proportion_table.pivot(
             index="cohort",
@@ -616,7 +630,7 @@ def plot_hospital_cluster_proportion(
     )
     clusters = sorted(int(cluster) for cluster in pivot.columns)
     pivot = pivot.reindex(columns=clusters)
-    figure, axis = plt.subplots(figsize=(12, 6), constrained_layout=True)
+    figure, axis = plt.subplots(figsize=(max(12, 0.45 * len(cohorts)), 6), constrained_layout=True)
     bottom = np.zeros(len(pivot))
     for cluster in clusters:
         values = pivot[cluster].to_numpy(float)
@@ -629,7 +643,7 @@ def plot_hospital_cluster_proportion(
         bottom += values
     axis.set_xticks(range(len(pivot)))
     axis.set_xticklabels(
-        ["Overall"] + [f"Hospital {index}" for index in range(1, 11)],
+        [cohort.replace("_", " ").title() for cohort in cohorts],
         rotation=45,
         ha="right",
     )
@@ -662,7 +676,7 @@ def plot_hospital_cosine_heatmap(
     title: str,
     path: Path,
 ) -> None:
-    cohorts = [f"hospital_{index}" for index in range(1, 11)]
+    cohorts = proportion_table.loc[proportion_table["cohort"] != "overall", "cohort"].drop_duplicates().tolist()
     clusters = sorted(proportion_table["cluster"].unique())
     matrix = np.vstack([
         [
@@ -684,11 +698,11 @@ def plot_hospital_cosine_heatmap(
     denominator = np.linalg.norm(matrix, axis=1, keepdims=True)
     normalized = matrix / np.maximum(denominator, 1e-12)
     similarity = normalized @ normalized.T
-    figure, axis = plt.subplots(figsize=(9, 8), constrained_layout=True)
-    image = axis.imshow(similarity, vmin=0, vmax=1, cmap="viridis")
-    labels = [f"Hospital {index}" for index in range(1, 11)]
-    axis.set_xticks(range(10))
-    axis.set_yticks(range(10))
+    figure, axis = plt.subplots(figsize=(max(9, len(cohorts) * 0.37), max(8, len(cohorts) * 0.31)), constrained_layout=True)
+    image = axis.imshow(similarity, vmin=0, vmax=1, cmap=NONNEGATIVE_HEATMAP)
+    labels = [cohort.replace("_", " ").title() for cohort in cohorts]
+    axis.set_xticks(range(len(cohorts)))
+    axis.set_yticks(range(len(cohorts)))
     axis.set_xticklabels(labels, rotation=45, ha="right")
     axis.set_yticklabels(labels)
     axis.set_title(title)
@@ -767,7 +781,318 @@ def run_hospital_comparison(
     return proportion_table
 
 
-def run_fixed_k_methods(
+def plot_hierarchical_cut(
+    tree: np.ndarray,
+    labels: np.ndarray,
+    height: float,
+    title: str,
+    path: Path,
+) -> None:
+    palette = ("#1f77b4", "#ff7f0e", "#32CD32", "#d62728", "#9467bd", "#bc9b00")
+    left_to_right = dict.fromkeys(labels[leaves_list(tree)])
+    colors = {
+        cluster: palette[index % len(palette)]
+        for index, cluster in enumerate(left_to_right)
+    }
+    node_clusters = labels.tolist()
+    for left, right in tree[:, :2].astype(int):
+        left_cluster, right_cluster = node_clusters[left], node_clusters[right]
+        node_clusters.append(left_cluster if left_cluster == right_cluster else 0)
+
+    fig, ax = plt.subplots(figsize=(13, 6))
+    dendrogram(
+        tree,
+        truncate_mode="lastp",
+        p=30,
+        leaf_rotation=90,
+        link_color_func=lambda node: (
+            colors.get(node_clusters[node], "#222222")
+        ),
+        ax=ax,
+    )
+    ax.axhline(height, color="#cb181d", linestyle="--", label=f"Cut height = {height:.4g}")
+    ax.set(
+        title=title,
+        xlabel="Leaf ID or number of ICU stays in a collapsed branch",
+        ylabel="Linkage distance",
+    )
+    ax.legend()
+    fig.tight_layout()
+    fig.savefig(path, dpi=180)
+    plt.close(fig)
+
+
+CANDIDATE_COLORS = ("#d7191c", "#14785d")
+
+
+def mark_ranked_candidates(axis, counts, scores, ranks):
+    handles = []
+    for rank, (color, label) in enumerate(zip(CANDIDATE_COLORS, ("First candidate", "Second candidate")), 1):
+        chosen = ranks.eq(rank).fillna(False)
+        if chosen.any():
+            x, y = counts[chosen], scores[chosen]
+            axis.scatter(
+                x, y, marker="*", s=285, facecolors="white",
+                edgecolors="white", linewidths=2, zorder=3,
+            )
+            handles.append(axis.scatter(
+                x, y, marker="*", s=240, color=color,
+                edgecolors="#202020", linewidths=0.9, zorder=4,
+                label=label,
+            ))
+    return handles
+
+
+def rank_ward_candidates(candidates: pd.DataFrame) -> pd.DataFrame:
+    """Keep the two largest Ward merge gaps, breaking ties with smaller k."""
+    ranked = candidates.sort_values(
+        ["merge_height_gap", "cluster_count"], ascending=[False, True]
+    ).reset_index(drop=True)
+    ranked["small_cluster_warning"] = ranked["smallest_cluster_fraction"] < 0.01
+    ranked["candidate_rank"] = ranked.index + 1
+    ranked["selected"] = ranked["candidate_rank"] <= 2
+    return ranked
+
+
+def plot_hierarchical_metrics(root: Path, title: str) -> None:
+    metrics = (
+        ("silhouette", "Silhouette ↑"),
+        ("calinski_harabasz", "Calinski–Harabasz ↑"),
+        ("davies_bouldin", "Davies–Bouldin ↓"),
+        ("smallest_cluster_fraction", "Smallest cluster (%)"),
+        ("merge_height_gap", "Merge-height gap"),
+    )
+    candidates = pd.read_csv(root / "ward" / "cut_candidates.csv").set_index("cluster_count")
+    ranks = candidates["candidate_rank"].where(as_bool(candidates["selected"]))
+    counts = range(2, 11)
+    figure, axes = plt.subplots(2, 3, figsize=(13, 7), constrained_layout=True)
+    figure.suptitle(title)
+    for axis, (column, label) in zip(axes.flat, metrics):
+        scores = candidates[column].reindex(counts)
+        if column == "smallest_cluster_fraction":
+            scores *= 100
+            axis.axhline(1, color="#777777", linestyle="--", label="1% warning")
+            axis.legend(frameon=False)
+        axis.plot(counts, scores, marker="o", color=LINE_BLUE)
+        mark_ranked_candidates(axis, candidates.index, scores.reindex(candidates.index), ranks)
+        axis.set(title=label, xlabel="k", xticks=list(counts), xlim=(1.75, 10.25))
+        axis.grid(alpha=0.2)
+    legend_axis = axes.flat[-1]
+    legend_axis.axis("off")
+    handles, labels = axes.flat[0].get_legend_handles_labels()
+    legend_axis.legend(handles, labels, loc="center", title="Ward candidates", frameon=False)
+    figure.savefig(root / "cut_metrics_comparison.png", dpi=180)
+    plt.close(figure)
+
+
+def run_hierarchical(
+    patient_ids: np.ndarray,
+    components: list[str],
+    values: np.ndarray,
+    model: pd.Series,
+    root: Path,
+    aligned_hospitals: dict[str, np.ndarray] | None,
+) -> None:
+    condensed_distances = pdist(values, metric="euclidean")
+    method = "ward"
+    tree = linkage(condensed_distances, method=method)
+    distances = squareform(condensed_distances)
+    del condensed_distances
+    solutions = []
+
+    output = root / method
+    output.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame({
+        "node_id": np.arange(len(values), 2 * len(values) - 1),
+        "left_child_id": tree[:, 0].astype(int),
+        "right_child_id": tree[:, 1].astype(int),
+        "merge_height": tree[:, 2],
+        "patient_count": tree[:, 3].astype(int),
+    }).to_csv(output / "linkage.csv", index=False)
+    pd.DataFrame({
+        "leaf_id": np.arange(len(values)),
+        "patientunitstayid": patient_ids,
+    }).to_csv(output / "leaf_index.csv", index=False)
+
+    candidates = []
+    labels_by_k = {}
+    heights = np.unique(tree[-10:, 2])
+    for lower, upper in zip(heights[:-1], heights[1:]):
+        height = lower + (upper - lower) / 2
+        if height >= upper:
+            height = lower
+        labels = fcluster(tree, t=height, criterion="distance")
+        _, counts = np.unique(labels, return_counts=True)
+        k = len(counts)
+        if not 2 <= k <= 10:
+            continue
+
+        min_fraction = counts.min() / len(values)
+        labels_by_k[k] = labels
+        candidates.append({
+            "linkage": method,
+            "cluster_count": k,
+            "cut_height": height,
+            "lower_merge_height": lower,
+            "upper_merge_height": upper,
+            "merge_height_gap": upper - lower,
+            "silhouette": silhouette_score(distances, labels, metric="precomputed"),
+            "calinski_harabasz": calinski_harabasz_score(values, labels),
+            "davies_bouldin": davies_bouldin_score(values, labels),
+            "smallest_cluster_fraction": min_fraction,
+            "meets_minimum_size": min_fraction >= 0.01,
+        })
+
+    if len(candidates) < 2:
+        raise ValueError(f"{model_label(model)} {method}: fewer than two distinct cuts yield 2–10 clusters")
+
+    ranked = rank_ward_candidates(pd.DataFrame(candidates))
+    ranked.to_csv(output / "cut_candidates.csv", index=False)
+
+    for candidate in ranked.loc[ranked["selected"]].to_dict("records"):
+        k = candidate["cluster_count"]
+        height = candidate["cut_height"]
+        labels = labels_by_k[k]
+        solutions.append((candidate, labels))
+        destination = output / f"k{k}"
+        destination.mkdir(exist_ok=True)
+        metadata = {
+            "method": "hierarchical",
+            "linkage": method,
+            "model": str(model["method"]),
+            "aggregation": str(model["aggregation"]),
+            "rank": int(model["rank"]),
+            "cluster_count": k,
+            "cut_height": height,
+        }
+
+        title = f"{model_label(model)}: {method}, k={k}"
+        plot_hierarchical_cut(
+            tree, labels, height, f"{title} (candidate {candidate['candidate_rank']})",
+            destination / "dendrogram.png",
+        )
+        pd.DataFrame([{**metadata, **candidate}]).to_csv(destination / "metrics.csv", index=False)
+        write_labels(patient_ids, labels, metadata, destination / "cluster_labels.csv")
+        sizes = cluster_sizes(patient_ids, labels, metadata)
+        sizes.to_csv(destination / "cluster_sizes.csv", index=False)
+        profiles = profile_rows(values, components, labels, metadata)
+        profiles.to_csv(destination / "cluster_profiles.csv", index=False)
+        plot_sizes(sizes, title, destination / "cluster_sizes.png")
+        plot_profile(profiles, title, destination / "cluster_profile_heatmap.png")
+        plot_pca(values, labels, title, destination / "pca_embedding.png")
+        if aligned_hospitals is not None:
+            run_hospital_comparison(model, values, labels, aligned_hospitals, destination, title)
+
+    agreement = []
+    for (left, left_labels), (right, right_labels) in combinations(solutions, 2):
+        agreement.append({
+            **{f"{key}_a": left[key] for key in ("linkage", "cluster_count", "cut_height")},
+            **{f"{key}_b": right[key] for key in ("linkage", "cluster_count", "cut_height")},
+            "adjusted_rand_index": adjusted_rand_score(left_labels, right_labels),
+        })
+    pd.DataFrame(agreement).to_csv(root / "solution_agreement.csv", index=False)
+    plot_hierarchical_metrics(root, f"{model_label(model)}: hierarchical cut metrics")
+
+
+def save_kmeans_candidates(scores: pd.DataFrame, output: Path) -> list[int]:
+    """Rank eligible K-means solutions lexicographically and retain up to two."""
+    candidates = scores.loc[scores.k.between(2, 10)].sort_values(
+        [
+            "pairwise_ari_median", "smallest_cluster_fraction", "explained_variance_pct",
+            "silhouette", "calinski_harabasz", "davies_bouldin", "k",
+        ],
+        ascending=[False, False, False, False, False, True, True],
+    ).head(2)
+    ranks = {k: rank for rank, k in enumerate(candidates.k, start=1)}
+    scores = scores.assign(
+        small_cluster_warning=scores.smallest_cluster_fraction.lt(0.01),
+        candidate_rank=scores.k.map(ranks).astype("Int64"),
+        selected=scores.k.isin(ranks),
+    )
+    scores.to_csv(output / "cut_metrics_comparison.csv", index=False)
+    plot_kmeans_cut_metrics(scores, output)
+    return list(ranks)
+
+
+def prune_kmeans_outputs(output: Path, selected: list[int]) -> None:
+    for folder in output.glob("k*"):
+        if folder.is_dir() and folder.name[1:].isdigit() and int(folder.name[1:]) not in selected:
+            rmtree(folder)
+
+
+def plot_kmeans_cut_metrics(scores: pd.DataFrame, output: Path) -> None:
+    metrics = (
+        ("pairwise_ari_median", "Median seed-pair ARI ↑"),
+        ("smallest_cluster_fraction", "Smallest cluster (%) ↑"),
+        ("explained_variance_pct", "Variance explained (%) ↑"),
+        ("silhouette", "Silhouette ↑"),
+        ("calinski_harabasz", "Calinski–Harabasz ↑"),
+        ("davies_bouldin", "Davies–Bouldin ↓"),
+    )
+    figure, axes = plt.subplots(2, 3, figsize=(13, 7), constrained_layout=True)
+    figure.suptitle(f"{output.name}: K-means cut metrics")
+    ranks = scores["candidate_rank"].where(as_bool(scores["selected"]))
+    for axis, (column, label) in zip(axes.flat, metrics):
+        values = scores[column]
+        if column == "smallest_cluster_fraction":
+            values = 100 * values
+            axis.axhline(1, color="#777777", linestyle="--", label="1% warning")
+            axis.legend(frameon=False)
+        axis.plot(scores.k, values, marker="o", color=LINE_BLUE)
+        mark_ranked_candidates(axis, scores.k, values, ranks)
+        axis.set(title=label, xlabel="k", xticks=scores.k.tolist())
+        axis.grid(alpha=0.2)
+    axes.flat[0].legend(frameon=False)
+    figure.savefig(output / "cut_metrics_comparison.png", dpi=180)
+    plt.close(figure)
+
+
+def save_kmeans_comparison(
+    values: np.ndarray,
+    model_output: Path,
+    labels_by_k: dict[int, np.ndarray],
+    median_ari_by_k: dict[int, float],
+) -> list[int]:
+    total_sum_of_squares = float(np.square(values - values.mean(axis=0)).sum())
+    if total_sum_of_squares == 0:
+        raise ValueError("Cannot compute K-means explained variance for constant factors")
+    rows = []
+    cut_rows = []
+    for k, labels in sorted(labels_by_k.items()):
+        inertia = 0.0
+        for cluster in np.unique(labels):
+            members = values[labels == cluster]
+            inertia += float(np.square(members - members.mean(axis=0)).sum())
+        rows.append({
+            "k": k,
+            "inertia": inertia,
+            "explained_variance_pct": 100 * (1 - inertia / total_sum_of_squares),
+        })
+
+        # Compute the exact silhouette in chunks to bound distance-matrix memory.
+        with config_context(working_memory=128):
+            silhouette = silhouette_score(values, labels)
+        smallest_fraction = np.unique(labels, return_counts=True)[1].min() / len(labels)
+        cut_rows.append({
+            "k": k,
+            "pairwise_ari_median": median_ari_by_k[k],
+            "silhouette": silhouette,
+            "calinski_harabasz": calinski_harabasz_score(values, labels),
+            "davies_bouldin": davies_bouldin_score(values, labels),
+            "smallest_cluster_fraction": smallest_fraction,
+            "meets_minimum_size": smallest_fraction >= 0.01,
+            "explained_variance_pct": rows[-1]["explained_variance_pct"],
+        })
+
+    selected = save_kmeans_candidates(pd.DataFrame(cut_rows), model_output)
+
+    scores = pd.DataFrame(rows)
+    scores.to_csv(model_output / "kmeans_fit.csv", index=False)
+    (model_output / "fit_vs_k.png").unlink(missing_ok=True)
+    return selected
+
+
+def run_kmeans(
     patient_ids: np.ndarray,
     components: list[str],
     values: np.ndarray,
@@ -775,188 +1100,83 @@ def run_fixed_k_methods(
     model_output: Path,
     cluster_counts: list[int],
     seeds: list[int],
-    spectral_neighbors: int,
-    aligned_hospitals: dict[str, np.ndarray],
-) -> tuple[pd.DataFrame, pd.DataFrame]:
-    metrics_rows: list[dict[str, object]] = []
-    agreement_rows: list[dict[str, object]] = []
-    method_labels: dict[str, dict[int, np.ndarray]] = {}
-
-    for method in ("kmeans", "hierarchical", "gmm", "spectral"):
-        for cluster_count in cluster_counts:
-            output = model_output / method / f"k{cluster_count}"
-            output.mkdir(parents=True, exist_ok=True)
-
-            seed_solutions: dict[int, np.ndarray] = {}
-            if method == "hierarchical":
-                seed_solutions[seeds[0]] = fit_fixed_k(
-                    values, method, cluster_count, seeds[0], spectral_neighbors
-                )
-            else:
-                for seed in seeds:
-                    seed_solutions[seed] = fit_fixed_k(
-                        values, method, cluster_count, seed, spectral_neighbors
-                    )
-
-            labels = seed_solutions[seeds[0]]
-            if method != "hierarchical":
-                labels = seed_solutions[seeds[0]]
-            method_labels.setdefault(method, {})[cluster_count] = labels
-
-            metadata = {
-                "method": method,
-                "aggregation": str(model["aggregation"]),
-                "model": str(model["method"]),
-                "rank": int(model["rank"]),
-                "cluster_count": cluster_count,
-            }
-            write_labels(
-                patient_ids,
-                labels,
-                metadata,
-                output / "cluster_labels.csv",
-            )
-
-            sizes = cluster_sizes(patient_ids, labels, metadata)
-            sizes.to_csv(output / "cluster_sizes.csv", index=False)
-            profiles = profile_rows(values, components, labels, metadata)
-            profiles.to_csv(output / "cluster_profiles.csv", index=False)
-
-            title = (
-                f"{model_label(model)}: {method}, k={cluster_count}"
-            )
-            plot_pca(values, labels, title, output / "pca_embedding.png")
-            plot_sizes(sizes, title, output / "cluster_sizes.png")
-            plot_profile(profiles, title, output / "cluster_profile_heatmap.png")
-            run_hospital_comparison(
-                model,
-                values,
-                labels,
-                aligned_hospitals,
-                output,
-                title,
-            )
-
-            if method == "gmm":
-                gmm = GaussianMixture(
-                    n_components=cluster_count,
-                    covariance_type="full",
-                    n_init=5,
-                    reg_covar=1e-6,
-                    random_state=seeds[0],
-                ).fit(values)
-                posterior = gmm.predict_proba(values)
-                pd.DataFrame(
-                    {
-                        "patientunitstayid": patient_ids,
-                        "maximum_posterior_probability": posterior.max(axis=1),
-                        "uncertain_below_0_70": posterior.max(axis=1) < 0.70,
-                        "uncertain_below_0_80": posterior.max(axis=1) < 0.80,
-                        "uncertain_below_0_90": posterior.max(axis=1) < 0.90,
-                    }
-                ).to_csv(output / "posterior_uncertainty.csv", index=False)
-                pd.DataFrame(
-                    [{"bic": float(gmm.bic(values)), "aic": float(gmm.aic(values))}]
-                ).to_csv(output / "bic_aic.csv", index=False)
-
-            if method != "hierarchical":
-                pairwise = pairwise_stability(seed_solutions)
-                pairwise.to_csv(output / "seed_pairwise_metrics.csv", index=False)
-                plot_stability(
-                    pairwise,
-                    f"{title}: seed stability",
-                    output / "seed_stability_heatmap.png",
-                )
-                metrics_rows.append(
-                    {
-                        **metadata,
-                        "seed_count": len(seed_solutions),
-                        "pairwise_ari_min": (
-                            float(pairwise["adjusted_rand_index"].min())
-                            if not pairwise.empty
-                            else np.nan
-                        ),
-                        "pairwise_ari_median": (
-                            float(pairwise["adjusted_rand_index"].median())
-                            if not pairwise.empty
-                            else np.nan
-                        ),
-                        "pairwise_ami_min": (
-                            float(pairwise["adjusted_mutual_info"].min())
-                            if not pairwise.empty
-                            else np.nan
-                        ),
-                        "pairwise_ami_median": (
-                            float(pairwise["adjusted_mutual_info"].median())
-                            if not pairwise.empty
-                            else np.nan
-                        ),
-                    }
-                )
-
-    for (method_a, method_b) in combinations(method_labels, 2):
-        for cluster_count in cluster_counts:
-            left = method_labels[method_a].get(cluster_count)
-            right = method_labels[method_b].get(cluster_count)
-            if left is None or right is None:
-                continue
-            agreement_rows.append(
-                {
-                    "model": model_label(model),
-                    "cluster_count": cluster_count,
-                    "method_a": method_a,
-                    "method_b": method_b,
-                    "adjusted_rand_index": float(adjusted_rand_score(left, right)),
-                    "adjusted_mutual_info": float(adjusted_mutual_info_score(left, right)),
-                }
-            )
-
-    return pd.DataFrame(metrics_rows), pd.DataFrame(agreement_rows)
-
-
-def run_hdbscan(
-    patient_ids: np.ndarray,
-    components: list[str],
-    values: np.ndarray,
-    model: pd.Series,
-    model_output: Path,
-    min_cluster_sizes: list[int],
-    min_samples_values: list[int | None],
-    aligned_hospitals: dict[str, np.ndarray],
+    aligned_hospitals: dict[str, np.ndarray] | None,
 ) -> pd.DataFrame:
-    parameter_rows: list[dict[str, object]] = []
-    hdbscan_output = model_output / "hdbscan"
-    hdbscan_output.mkdir(parents=True, exist_ok=True)
+    metrics_rows: list[dict[str, object]] = []
 
-    for min_cluster_size in min_cluster_sizes:
-        for min_samples in min_samples_values:
-            parameter_name = f"mcs{min_cluster_size}_ms{min_samples if min_samples is not None else 'auto'}"
-            output = hdbscan_output / parameter_name
-            output.mkdir(parents=True, exist_ok=True)
-            labels = fit_hdbscan(values, min_cluster_size, min_samples)
-            effective_clusters = sorted(set(labels.tolist()) - {-1})
-            metadata = {
-                "method": "hdbscan",
-                "aggregation": str(model["aggregation"]),
-                "model": str(model["method"]),
-                "rank": int(model["rank"]),
-                "min_cluster_size": min_cluster_size,
-                "min_samples": min_samples if min_samples is not None else "auto",
+    model_output.mkdir(parents=True, exist_ok=True)
+    shared_metadata = {
+        "method": "kmeans",
+        "aggregation": str(model["aggregation"]),
+        "model": str(model["method"]),
+        "rank": int(model["rank"]),
+    }
+    labels_by_k = {}
+    pairwise_by_k = {}
+    for cluster_count in sorted(set(cluster_counts)):
+        seed_solutions = {
+            seed: KMeans(n_clusters=cluster_count, n_init=20, random_state=seed)
+            .fit_predict(values) + 1
+            for seed in seeds
+        }
+        labels_by_k[cluster_count] = seed_solutions[seeds[0]]
+
+        pairwise = pairwise_stability(seed_solutions)
+        pairwise_by_k[cluster_count] = pairwise
+        metrics_rows.append(
+            {
+                **shared_metadata,
+                "cluster_count": cluster_count,
+                "seed_count": len(seed_solutions),
+                "pairwise_ari_min": (
+                    float(pairwise["adjusted_rand_index"].min())
+                    if not pairwise.empty
+                    else np.nan
+                ),
+                "pairwise_ari_median": (
+                    float(pairwise["adjusted_rand_index"].median())
+                    if not pairwise.empty
+                    else np.nan
+                ),
+                "pairwise_ami_min": (
+                    float(pairwise["adjusted_mutual_info"].min())
+                    if not pairwise.empty
+                    else np.nan
+                ),
+                "pairwise_ami_median": (
+                    float(pairwise["adjusted_mutual_info"].median())
+                    if not pairwise.empty
+                    else np.nan
+                ),
             }
-            write_labels(patient_ids, labels, metadata, output / "cluster_labels.csv")
-            sizes = cluster_sizes(patient_ids, labels, metadata)
-            sizes.to_csv(output / "cluster_sizes.csv", index=False)
-            profiles = profile_rows(values, components, labels, metadata)
-            profiles.to_csv(output / "cluster_profiles.csv", index=False)
+        )
 
-            title = (
-                f"{model_label(model)}: HDBSCAN "
-                f"mcs={min_cluster_size}, ms={min_samples if min_samples is not None else 'auto'}"
-            )
-            plot_pca(values, labels, title, output / "pca_embedding.png")
-            plot_sizes(sizes, title, output / "cluster_sizes.png")
-            if not profiles.empty:
-                plot_profile(profiles, title, output / "cluster_profile_heatmap.png")
+    median_ari_by_k = {row["cluster_count"]: row["pairwise_ari_median"] for row in metrics_rows}
+    selected = save_kmeans_comparison(values, model_output, labels_by_k, median_ari_by_k)
+    for cluster_count in selected:
+        output = model_output / f"k{cluster_count}"
+        output.mkdir(exist_ok=True)
+        labels = labels_by_k[cluster_count]
+        metadata = {**shared_metadata, "cluster_count": cluster_count}
+        write_labels(
+            patient_ids,
+            labels,
+            metadata,
+            output / "cluster_labels.csv",
+        )
+
+        sizes = cluster_sizes(patient_ids, labels, metadata)
+        sizes.to_csv(output / "cluster_sizes.csv", index=False)
+        profiles = profile_rows(values, components, labels, metadata)
+        profiles.to_csv(output / "cluster_profiles.csv", index=False)
+
+        title = (
+            f"{model_label(model)}: kmeans, k={cluster_count}"
+        )
+        plot_pca(values, labels, title, output / "pca_embedding.png")
+        plot_sizes(sizes, title, output / "cluster_sizes.png")
+        plot_profile(profiles, title, output / "cluster_profile_heatmap.png")
+        if aligned_hospitals is not None:
             run_hospital_comparison(
                 model,
                 values,
@@ -966,122 +1186,144 @@ def run_hdbscan(
                 title,
             )
 
-            parameter_rows.append(
-                {
-                    **metadata,
-                    "effective_cluster_count": len(effective_clusters),
-                    "noise_patient_count": int(np.sum(labels == -1)),
-                    "noise_fraction": float(np.mean(labels == -1)),
-                    "smallest_cluster_fraction": (
-                        float(sizes.loc[sizes["cluster"] != -1, "patient_fraction"].min())
-                        if np.any(sizes["cluster"] != -1)
-                        else 0.0
-                    ),
-                }
-            )
+        pairwise = pairwise_by_k[cluster_count]
+        pairwise.to_csv(output / "seed_pairwise_metrics.csv", index=False)
+        plot_stability(
+            pairwise,
+            f"{title}: seed stability",
+            output / "seed_stability_heatmap.png",
+        )
+    prune_kmeans_outputs(model_output, selected)
+    return pd.DataFrame(metrics_rows)
 
-    parameter_table = pd.DataFrame(parameter_rows)
-    parameter_table.to_csv(hdbscan_output / "parameter_search.csv", index=False)
-    return parameter_table
+
+def plot_cross_method_agreement(
+    scores: pd.DataFrame, model_name: str, path: Path,
+) -> None:
+    figure, axes = plt.subplots(ncols=2, figsize=(11, 3.8), layout="constrained")
+    # A shared scale keeps both metrics and the two models comparable.
+    for axis, (column, title) in zip(axes, (
+        ("adjusted_rand_index", "Adjusted Rand index (ARI)"),
+        ("adjusted_mutual_info", "Adjusted mutual information (AMI)"),
+    )):
+        matrix = scores.pivot(index="ward_k", columns="kmeans_k", values=column)
+        image = axis.imshow(matrix, cmap=SIGNED_HEATMAP, vmin=-1, vmax=1, aspect="auto")
+        axis.set(
+            title=title,
+            xlabel="K-means k",
+            ylabel="Ward k",
+            xticks=range(len(matrix.columns)),
+            xticklabels=matrix.columns,
+            yticks=range(len(matrix.index)),
+            yticklabels=matrix.index,
+        )
+        for (row, col), value in np.ndenumerate(matrix.to_numpy()):
+            axis.text(col, row, f"{value:.2f}", ha="center", va="center",
+                      fontsize=8, color="white" if abs(value) >= 0.65 else "#202020")
+    figure.suptitle(f"{model_name}: K-means vs. selected Ward cuts")
+    figure.colorbar(image, ax=axes, shrink=0.85)
+    figure.savefig(path, dpi=180)
+    plt.close(figure)
+
+
+def compare_selected_methods(
+    algorithm_root: Path, model_name: str, cluster_counts: list[int] | None = None,
+) -> list[dict[str, object]]:
+    folder = algorithm_root / "hierarchical" / model_name / "ward"
+    kmeans = algorithm_root / "kmeans" / model_name
+    candidates = pd.read_csv(folder / "cut_candidates.csv")
+    ward_counts = candidates.loc[as_bool(candidates["selected"]), "cluster_count"]
+    if cluster_counts is None:
+        cluster_counts = [
+            int(path.parent.name[1:])
+            for path in kmeans.glob("k*/cluster_labels.csv")
+            if path.parent.name[1:].isdigit()
+        ]
+
+    rows = []
+    same_k = []
+    for kmeans_k in sorted(set(cluster_counts)):
+        reference = kmeans / f"k{kmeans_k}" / "cluster_labels.csv"
+        left = pd.read_csv(reference).set_index("patientunitstayid")["cluster"]
+        for ward_k in ward_counts:
+            right = pd.read_csv(
+                folder / f"k{ward_k}" / "cluster_labels.csv"
+            ).set_index("patientunitstayid")["cluster"]
+            if not left.index.is_unique or not right.index.is_unique or (
+                len(left) != len(right) or not left.index.isin(right.index).all()
+            ):
+                raise ValueError(
+                    f"Mismatched ICU stays for {model_name}, K-means k={kmeans_k}, Ward k={ward_k}"
+                )
+            right = right.reindex(left.index)
+            metrics = {
+                "adjusted_rand_index": adjusted_rand_score(left, right),
+                "adjusted_mutual_info": adjusted_mutual_info_score(left, right),
+            }
+            rows.append({"kmeans_k": kmeans_k, "ward_k": ward_k, **metrics})
+            if kmeans_k == ward_k:
+                same_k.append({
+                    "model": model_name,
+                    "cluster_count": ward_k,
+                    "method_a": "kmeans",
+                    "method_b": "hierarchical",
+                    "linkage": "ward",
+                    **metrics,
+                })
+
+    if rows:
+        scores = pd.DataFrame(rows)
+        scores.to_csv(kmeans / "cross_method_agreement.csv", index=False, float_format="%.6f")
+        plot_cross_method_agreement(scores, model_name, kmeans / "cross_method_agreement.png")
+    candidate_order = {k: index for index, k in enumerate(ward_counts)}
+    return sorted(same_k, key=lambda row: candidate_order[row["cluster_count"]])
 
 
 def parse_int_list(text: str) -> list[int]:
     return [int(value.strip()) for value in text.split(",") if value.strip()]
 
 
-def parse_optional_int_list(text: str) -> list[int | None]:
-    result: list[int | None] = []
-    for value in text.split(","):
-        value = value.strip()
-        if not value:
-            continue
-        result.append(None if value.lower() in {"none", "auto"} else int(value))
-    return result
-
-
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--results-root", type=Path, default=RESULTS_ROOT)
     parser.add_argument("--output-root", type=Path, default=OUTPUT_ROOT)
-    parser.add_argument("--cluster-counts", default="2,3,4,5,6")
-    parser.add_argument("--seeds", default="42,43,44,45,46")
-    parser.add_argument("--spectral-neighbors", type=int, default=20)
+    parser.add_argument("--cluster-counts", default="2,3,4,5,6,7,8,9,10")
+    parser.add_argument("--seeds", default=",".join(map(str, SEEDS)))
     parser.add_argument(
-        "--only-hdbscan",
-        action="store_true",
-        help="Run HDBSCAN without rerunning the fixed-k clustering methods.",
+        "--only-hierarchical", action="store_true",
+        help="Run only Ward hierarchical clustering.",
     )
-    parser.add_argument(
-        "--hdbscan-min-cluster-sizes",
-        default="5,10",
-    )
-    parser.add_argument("--hdbscan-min-samples", default="5,10,20,50")
     args = parser.parse_args()
 
+    primary = read_primary_models(args.results_root)
     cluster_counts = parse_int_list(args.cluster_counts)
     seeds = parse_int_list(args.seeds)
-    hdbscan_sizes = parse_int_list(args.hdbscan_min_cluster_sizes)
-    hdbscan_samples = parse_optional_int_list(args.hdbscan_min_samples)
+    algorithms = args.output_root / "Algorithm_based"
+    for category in ("Model_based", "Algorithm_based", "Functional"):
+        (args.output_root / category).mkdir(parents=True, exist_ok=True)
 
-    primary = read_primary_models(args.results_root)
-    all_metrics: list[pd.DataFrame] = []
-    all_agreement: list[pd.DataFrame] = []
-    all_hdbscan: list[pd.DataFrame] = []
-
+    all_metrics = []
     for _, model in primary.iterrows():
+        name = model_label(model)
         patient_ids, components, values = load_factors(args.results_root, model)
-        model_output = args.output_root / model_label(model)
-        model_output.mkdir(parents=True, exist_ok=True)
         _, _, _, aligned_hospitals = load_overall_scaler_and_aligned_hospital(
-            args.results_root,
-            model,
+            args.results_root, model,
         )
-
-        if not args.only_hdbscan:
-            metrics, agreement = run_fixed_k_methods(
-                patient_ids,
-                components,
-                values,
-                model,
-                model_output,
-                cluster_counts,
-                seeds,
-                args.spectral_neighbors,
-                aligned_hospitals,
-            )
-            all_metrics.append(metrics)
-            all_agreement.append(agreement)
-
-        hdbscan = run_hdbscan(
-            patient_ids,
-            components,
-            values,
-            model,
-            model_output,
-            hdbscan_sizes,
-            hdbscan_samples,
-            aligned_hospitals,
+        run_hierarchical(
+            patient_ids, components, values, model,
+            algorithms / "hierarchical" / name, aligned_hospitals,
         )
-        all_hdbscan.append(hdbscan)
+        if not args.only_hierarchical:
+            all_metrics.append(run_kmeans(
+                patient_ids, components, values, model,
+                algorithms / "kmeans" / name, cluster_counts, seeds, aligned_hospitals,
+            ))
 
-    args.output_root.mkdir(parents=True, exist_ok=True)
     if all_metrics:
         pd.concat(all_metrics, ignore_index=True).to_csv(
-            args.output_root / "fixed_k_seed_stability.csv",
-            index=False,
-            float_format="%.6f",
+            algorithms / "kmeans" / "fixed_k_seed_stability.csv",
+            index=False, float_format="%.6f",
         )
-    if all_agreement:
-        pd.concat(all_agreement, ignore_index=True).to_csv(
-            args.output_root / "cross_method_agreement.csv",
-            index=False,
-            float_format="%.6f",
-        )
-    pd.concat(all_hdbscan, ignore_index=True).to_csv(
-        args.output_root / "hdbscan_parameter_search.csv",
-        index=False,
-        float_format="%.6f",
-    )
 
 
 if __name__ == "__main__":

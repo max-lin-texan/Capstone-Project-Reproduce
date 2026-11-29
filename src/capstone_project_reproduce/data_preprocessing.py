@@ -17,6 +17,9 @@ saturation. The other columns stay in the model and are imputed when missing.
 """
 
 import argparse
+import json
+from stat import S_IMODE
+from tempfile import TemporaryDirectory
 from pathlib import Path
 
 import numpy as np
@@ -62,6 +65,7 @@ NEW_REQUIRED_FEATURES = [
 ICD_PATH = DATA_DIR / "icd_by_stay.csv"
 COLUMNS = ["patientunitstayid", "hour", *FEATURES]
 DECIMAL_PLACES = 5
+DEFAULT_SHIFT_METHOD = "zero"
 
 
 def _features(features: list[str] | None) -> list[str]:
@@ -121,10 +125,29 @@ def ensure_icd_lookup(path: Path = ICD_PATH) -> pd.DataFrame:
     return lookup
 
 
-def imputed_is_current(path: Path, new: bool = False) -> bool:
+def file_revision(path: Path) -> list[int]:
+    stat = path.stat()
+    return [stat.st_size, stat.st_mtime_ns]
+
+
+def imputed_provenance(path: Path, new: bool) -> dict:
+    source = MEASUREMENT_PATH_NEW if new else MEASUREMENT_PATH
+    dependencies = [source, Path(__file__)]
+    if not new:
+        dependencies.append(ICD_PATH)
+    return {"files": {str(item): file_revision(item) for item in dependencies},
+            "output": file_revision(path), "shift_method": DEFAULT_SHIFT_METHOD,
+            "bounds": "nonnegative except base_excess; oxygen_saturation <= 100"}
+
+
+def imputed_is_current(path: Path, new: bool = False, *, require_provenance: bool = False) -> bool:
     """True when this file is the screened cohort with a complete hourly grid."""
     if not path.exists():
         return False
+    if require_provenance:
+        manifest = path.with_suffix(".provenance.json")
+        if not manifest.exists() or json.loads(manifest.read_text()) != imputed_provenance(path, new):
+            return False
     header = path.open().readline().strip().split(",")
     features = list(NEW_FEATURES if new else FEATURES)
     if any(feature not in header for feature in features):
@@ -205,7 +228,7 @@ def aggregate_hourly(
     volumes = [feature for feature in features if feature in VOLUME_FEATURES]
     frame = measurements.loc[:, ["patientunitstayid", "offset", *features]].copy()
     hour = (frame["offset"] // 60).astype("int64")
-    keep = (hour >= 0) & (hour <= N_HOURS)
+    keep = frame["offset"].between(0, N_HOURS * 60)
     frame = frame.loc[keep].copy()
     frame["hour"] = hour.loc[keep].clip(upper=N_HOURS - 1).to_numpy()
     keys = ["patientunitstayid", "hour"]
@@ -339,19 +362,7 @@ def update_patient_factors(
     batch_size: int = 512,
 ) -> np.ndarray:
     """Least squares for U with V held fixed. Missing entries are ignored."""
-    observed = np.where(mask, matrix, 0.0)
-    n_patients, _ = matrix.shape
-    rank = feature_factors.shape[1]
-    patient_factors = np.zeros((n_patients, rank))
-    diagonal = np.arange(rank)
-    for start in range(0, n_patients, batch_size):
-        stop = min(start + batch_size, n_patients)
-        weighted = feature_factors[None, :, :] * mask[start:stop, :, None]
-        gram = np.einsum("bjr,bjs->brs", weighted, weighted)
-        gram[:, diagonal, diagonal] += ridge
-        rhs = np.einsum("bjr,bj->br", weighted, observed[start:stop])
-        patient_factors[start:stop] = np.linalg.solve(gram, rhs[..., None])[..., 0]
-    return patient_factors
+    return _solve_masked_rows(matrix, mask, feature_factors, ridge, batch_size)
 
 
 def update_feature_factors(
@@ -362,19 +373,27 @@ def update_feature_factors(
     batch_size: int = 64,
 ) -> np.ndarray:
     """Least squares for V with U held fixed. Missing entries are ignored."""
-    observed = np.where(mask, matrix, 0.0)
-    _, width = matrix.shape
-    rank = patient_factors.shape[1]
-    feature_factors = np.zeros((width, rank))
+    return _solve_masked_rows(matrix.T, mask.T, patient_factors, ridge, batch_size)
+
+
+def _solve_masked_rows(matrix, mask, factors, ridge, batch_size):
+    """Build the symmetric ridge normal equations with matrix multiplication."""
+    rank = factors.shape[1]
+    left, right = np.triu_indices(rank)
+    products = factors[:, left] * factors[:, right]
     diagonal = np.arange(rank)
-    for start in range(0, width, batch_size):
-        stop = min(start + batch_size, width)
-        weighted = patient_factors[:, None, :] * mask[:, start:stop, None]
-        gram = np.einsum("nbr,nbs->brs", weighted, weighted)
+    result = np.empty((len(matrix), rank))
+    for start in range(0, len(matrix), batch_size):
+        stop = start + batch_size
+        observed = mask[start:stop]
+        upper = observed.astype(float) @ products
+        gram = np.empty((len(observed), rank, rank))
+        gram[:, left, right] = upper
+        gram[:, right, left] = upper
         gram[:, diagonal, diagonal] += ridge
-        rhs = np.einsum("nbr,nb->br", weighted, observed[:, start:stop])
-        feature_factors[start:stop] = np.linalg.solve(gram, rhs[..., None])[..., 0]
-    return feature_factors
+        rhs = np.where(observed, matrix[start:stop], 0.0) @ factors
+        result[start:stop] = np.linalg.solve(gram, rhs[..., None])[..., 0]
+    return result
 
 
 def fit_low_rank(
@@ -439,9 +458,36 @@ def search_shifts(
     for step in range(-max_shift, max_shift + 1):
         if step == 0:
             continue
-        shifted = shift_tensor(tensor, np.full(n_patients, step, dtype=np.int64))
-        sse = _sse_by_patient(shifted, reconstruction)
+        if abs(step) >= tensor.shape[2]:
+            continue
+        if step > 0:
+            sse = _sse_by_patient(tensor[:, :, :-step], reconstruction[:, :, step:])
+        else:
+            sse = _sse_by_patient(tensor[:, :, -step:], reconstruction[:, :, :step])
         better = sse < best_sse
+        best[better] = step
+        best_sse[better] = sse[better]
+    return best
+
+
+def search_shifts_shared(
+    tensor: np.ndarray,
+    reconstruction: np.ndarray,
+    max_shift: int,
+) -> np.ndarray:
+    """Score candidate shifts on the same original observed cells."""
+    best = np.zeros(tensor.shape[0], dtype=np.int64)
+    stop = tensor.shape[2] - max_shift
+    if max_shift == 0 or stop <= max_shift:
+        return best
+    interior = tensor[:, :, max_shift:stop]
+    eligible = np.isfinite(interior).sum(axis=(1, 2)) >= 2
+    best_sse = _sse_by_patient(interior, reconstruction[:, :, max_shift:stop])
+    for step in range(-max_shift, max_shift + 1):
+        if step == 0:
+            continue
+        sse = _sse_by_patient(interior, reconstruction[:, :, max_shift + step:stop + step])
+        better = eligible & (sse < best_sse)
         best[better] = step
         best_sse[better] = sse[better]
     return best
@@ -456,12 +502,19 @@ def impute_missing(
     n_sweeps: int = 5,
     tol: float = 1e-4,
     seed: int = 0,
+    shift_method: str = DEFAULT_SHIFT_METHOD,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Alternate low-rank completion and per-patient time shifts until convergence.
 
     Returns the imputed tensor in the original units on the aligned clock, the
     shift of each patient, and the feature means and standard deviations.
     """
+    searches = {"legacy": search_shifts, "shared": search_shifts_shared}
+    if shift_method == "zero":
+        max_shift = 0
+    elif shift_method not in searches:
+        raise ValueError(f"Unknown shift method: {shift_method}")
+    search = searches.get(shift_method, search_shifts)
     if rank < 1:
         raise ValueError("rank must be at least 1")
     if max_outer < 1:
@@ -490,7 +543,7 @@ def impute_missing(
         )
         reconstruction = reconstruction_tensor(patient_factors, feature_factors, shape)
         loss = observed_loss(shifted, reconstruction)
-        proposed = search_shifts(standardized, reconstruction, max_shift)
+        proposed = search(standardized, reconstruction, max_shift)
         if previous_loss is None:
             relative = np.inf
         else:
@@ -574,6 +627,7 @@ def fill_hourly_table(
     imputed: np.ndarray,
     shifts: np.ndarray,
     features: list[str] | None = None,
+    *, enforce_bounds: bool = False,
 ) -> pd.DataFrame:
     """One row per patient and hour, with every feature cell filled.
 
@@ -595,6 +649,11 @@ def fill_hourly_table(
     )
     features = _features(features)
     for feature_index, feature in enumerate(features):
+        if enforce_bounds and feature != "base_excess":
+            mask = missing[:, feature_index, :]
+            upper = 100 if feature == "oxygen_saturation" else np.inf
+            column = filled[:, feature_index, :]
+            column[mask] = np.clip(column[mask], 0, upper)
         frame[feature] = filled[:, feature_index, :].reshape(-1)
     return frame[["patientunitstayid", "hour", *features]]
 
@@ -618,9 +677,14 @@ def save_imputed_measurements(
 ) -> Path:
     """Write the filled measurement table with five digits after the decimal point."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    round_features(filled, features=features).to_csv(
-        path, index=False, float_format=f"%.{DECIMAL_PLACES}f"
-    )
+    with TemporaryDirectory(prefix=".imputed-", dir=path.parent) as directory:
+        staged = Path(directory) / path.name
+        round_features(filled, features=features).to_csv(
+            staged, index=False, float_format=f"%.{DECIMAL_PLACES}f"
+        )
+        if path.is_file():
+            staged.chmod(S_IMODE(path.stat().st_mode))
+        staged.replace(path)
     return path
 
 
@@ -636,6 +700,7 @@ def preprocess(
     tol: float = 1e-4,
     seed: int = 0,
     new: bool = False,
+    shift_method: str = DEFAULT_SHIFT_METHOD,
 ) -> pd.DataFrame:
     """Aggregate to hours, impute, and save one row per patient-hour."""
     features = list(NEW_FEATURES if new else FEATURES)
@@ -659,8 +724,9 @@ def preprocess(
         n_sweeps=n_sweeps,
         tol=tol,
         seed=seed,
+        shift_method=shift_method,
     )
-    filled = fill_hourly_table(stays, hourly, imputed, shifts, features)
+    filled = fill_hourly_table(stays, hourly, imputed, shifts, features, enforce_bounds=True)
     if not new:
         diagnoses = ensure_icd_lookup()
         filled = filled.merge(diagnoses, on="patientunitstayid", how="left")
@@ -678,11 +744,14 @@ def main() -> None:
     args = parser.parse_args()
     ensure_icd_lookup()
     path = imputed_table_path(args.how, new=args.new)
-    if imputed_is_current(path, new=args.new):
+    if imputed_is_current(path, new=args.new, require_provenance=True):
         print(f"reusing {path}")
         return
     measurement_path = MEASUREMENT_PATH_NEW if args.new else MEASUREMENT_PATH
     preprocess(measurement_path=measurement_path, output_path=path, how=args.how, new=args.new)
+    path.with_suffix(".provenance.json").write_text(
+        json.dumps(imputed_provenance(path, args.new), indent=2) + "\n"
+    )
 
 
 if __name__ == "__main__":

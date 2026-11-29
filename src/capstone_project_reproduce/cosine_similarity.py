@@ -8,6 +8,7 @@ hospitals in hospital_map.csv. Ranks are analyzed independently; no results
 are pooled across ranks or model settings.
 """
 
+import argparse
 from pathlib import Path
 
 import matplotlib
@@ -17,6 +18,11 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from scipy.optimize import linear_sum_assignment
+
+if __package__:
+    from .heatmap_colors import NONNEGATIVE_HEATMAP
+else:
+    from heatmap_colors import NONNEGATIVE_HEATMAP
 
 PROJECT_DIR = Path(__file__).resolve().parents[2]
 RESULTS_ROOT = PROJECT_DIR / "results"
@@ -30,11 +36,11 @@ OUTPUT_ROOT = RESULTS_ROOT / "cosine_similarity"
 def cohort_labels() -> list[tuple[str, str | None]]:
     """Display name and the hospital argument, with overall first."""
     try:
-        from .hospitals import MAP_PATH
+        from .hospitals import PATIENT_MAP_PATH
     except ImportError:
-        from hospitals import MAP_PATH
+        from hospitals import PATIENT_MAP_PATH
 
-    names = pd.read_csv(MAP_PATH)["name"].astype(str).tolist()
+    names = pd.read_csv(PATIENT_MAP_PATH)["name"].astype(str).tolist()
     return [*[(name, name) for name in names], ("overall", None)]
 
 
@@ -126,8 +132,8 @@ def similarity_matrices(
 def save_heatmap(frame: pd.DataFrame, path: Path, title: str) -> None:
     """Write the annotated heatmap."""
     values = frame.to_numpy(float)
-    figure, axis = plt.subplots(figsize=(12, 10))
-    image = axis.imshow(values, vmin=0, vmax=1, cmap="viridis")
+    figure, axis = plt.subplots(figsize=(max(12, 0.42 * len(frame)), max(10, 0.36 * len(frame))))
+    image = axis.imshow(values, vmin=0, vmax=1, cmap=NONNEGATIVE_HEATMAP)
     axis.set_xticks(range(len(frame.columns)))
     axis.set_xticklabels(list(frame.columns), rotation=45, ha="right")
     axis.set_yticks(range(len(frame.index)))
@@ -135,7 +141,7 @@ def save_heatmap(frame: pd.DataFrame, path: Path, title: str) -> None:
     axis.set_title(title)
     for row in range(values.shape[0]):
         for column in range(values.shape[1]):
-            color = "white" if values[row, column] < 0.55 else "black"
+            color = "white" if values[row, column] > 0.65 else "black"
             axis.text(column, row, f"{values[row, column]:.2f}", ha="center", va="center", color=color, fontsize=7)
     figure.colorbar(image, ax=axis, fraction=0.046, pad=0.04)
     figure.tight_layout()
@@ -144,6 +150,15 @@ def save_heatmap(frame: pd.DataFrame, path: Path, title: str) -> None:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--plots-only", action="store_true", help="Redraw heatmaps from saved CSVs.")
+    args = parser.parse_args()
+    if args.plots_only:
+        for path in sorted(OUTPUT_ROOT.glob("feature_*/*/rank*_*.csv")):
+            panel, setting = path.relative_to(OUTPUT_ROOT).parts[:2]
+            title = f"{panel} {setting.replace('_', ' ')} {path.stem.replace('_', ' ')}"
+            save_heatmap(pd.read_csv(path, index_col=0), path.with_suffix(".png"), title)
+        return
     for new in (False, True):
         panel = "feature_11" if new else "feature_7"
         for method in METHODS:

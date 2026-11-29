@@ -21,6 +21,8 @@ from scipy.optimize import linear_sum_assignment
 
 from .cosine_similarity import abs_cosine_matrix, loadings, paired_scores
 
+from .heatmap_colors import NONNEGATIVE_HEATMAP, SIGNED_HEATMAP
+
 PROJECT_DIR = Path(__file__).resolve().parents[2]
 RESULTS_ROOT = PROJECT_DIR / "results"
 SELECTION_NAME = "model_selection.csv"
@@ -100,7 +102,11 @@ def plot_loading_heatmap(
     if absolute:
         values = values.abs()
     figure, axis = plt.subplots(figsize=(max(8, values.shape[1] * 0.55), 7))
-    image = axis.imshow(values.to_numpy(float), aspect="auto", cmap="viridis")
+    image = axis.imshow(
+        values.to_numpy(float), aspect="auto",
+        cmap=NONNEGATIVE_HEATMAP if absolute else SIGNED_HEATMAP,
+        vmin=0 if absolute else -1, vmax=1,
+    )
     axis.set_xticks(range(values.shape[1]))
     axis.set_xticklabels(values.columns, rotation=45, ha="right")
     axis.set_yticks(range(values.shape[0]))
@@ -302,11 +308,10 @@ def plot_combined_hospital_map(
         squeeze=False,
     )
     figure.subplots_adjust(left=0.16, right=0.88, bottom=0.08, top=0.92, wspace=0.35, hspace=0.55)
-    maximum = max(float(np.nanmax(values)) for _, values in panels)
     image = None
     flat_axes = axes.ravel()
     for panel_index, (axis, (cohort, values)) in enumerate(zip(flat_axes, panels)):
-        image = axis.imshow(values, aspect="auto", cmap="viridis", vmin=0, vmax=maximum)
+        image = axis.imshow(values, aspect="auto", cmap=NONNEGATIVE_HEATMAP, vmin=0, vmax=1)
         axis.set_title(cohort)
         axis.set_xticks(range(component_count))
         axis.set_xticklabels([f"comp{i + 1}" for i in range(component_count)], rotation=90)

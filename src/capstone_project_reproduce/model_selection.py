@@ -25,8 +25,9 @@ DEFAULT_ELBOW_IMPROVEMENT = 0.02
 
 
 def result_directories(results_root: Path) -> list[Path]:
-    """Return result directories containing a fit summary."""
-    return sorted(path.parent for path in results_root.glob("**/fit_summary.csv"))
+    """Find fit summaries in the production decomposition results."""
+    decomposition_root = results_root / "cpd&nncpd"
+    return sorted(path.parent for path in decomposition_root.glob("feature_*/*/*/fit_summary.csv"))
 
 
 def metadata_for(directory: Path, results_root: Path) -> dict[str, str]:

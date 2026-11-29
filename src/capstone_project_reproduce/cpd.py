@@ -1,6 +1,6 @@
 """CP decomposition of the imputed hourly tensor (patient x feature x hour).
 
-Each feature is z-scored across patients and hours. Ranks 1-10 are fitted with
+Each feature is z-scored across patients and hours. Ranks 1–15 are fitted with
 several random starts. Factors, a fit summary, and a fit-versus-rank plot are
 saved under results/cpd&nncpd/feature_7/overall/cpd_mean/, cpd_median/, or
 cpd_last/. ``--new`` reads the eleven-feature table and writes the same names
@@ -9,6 +9,7 @@ hospital and writes under that name instead of overall.
 """
 
 import argparse
+import json
 from pathlib import Path
 
 import matplotlib
@@ -18,17 +19,34 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import pyttb as ttb
+from scipy.optimize import linear_sum_assignment
 
-from data_preprocessing import (
-    DECIMAL_PLACES,
-    FEATURES,
-    IMPUTED_PATH,
-    N_HOURS,
-    NEW_FEATURES,
-    imputed_is_current,
-    imputed_table_path,
-)
-from hospitals import cohort_name, subset_stays
+if __package__:
+    from .plot_style import LINE_BLUE
+    from .data_preprocessing import (
+        DECIMAL_PLACES,
+        FEATURES,
+        file_revision,
+        IMPUTED_PATH,
+        N_HOURS,
+        NEW_FEATURES,
+        imputed_is_current,
+        imputed_table_path,
+    )
+    from .hospitals import PATIENT_MAP_PATH, PATIENT_PATH, cohort_name, subset_stays
+else:
+    from plot_style import LINE_BLUE
+    from data_preprocessing import (
+        DECIMAL_PLACES,
+        FEATURES,
+        file_revision,
+        IMPUTED_PATH,
+        N_HOURS,
+        NEW_FEATURES,
+        imputed_is_current,
+        imputed_table_path,
+    )
+    from hospitals import PATIENT_MAP_PATH, PATIENT_PATH, cohort_name, subset_stays
 
 PROJECT_DIR = Path(__file__).resolve().parents[2]
 RESULTS_ROOT = PROJECT_DIR / "results"
@@ -46,18 +64,37 @@ def cpd_results_dir(how: str, new: bool = False, hospital: str | None = None) ->
     if how not in {"mean", "median", "last"}:
         raise ValueError("how must be 'mean', 'median', or 'last'")
     panel = "feature_11" if new else "feature_7"
-    return RESULTS_ROOT / "cpd&nncpd" / panel / cohort_name(hospital) / f"cpd_{how}"
+    return RESULTS_ROOT / "cpd&nncpd" / panel / cohort_name(hospital, PATIENT_MAP_PATH) / f"cpd_{how}"
 
 
-def decomposition_complete(results_dir: Path) -> bool:
-    """True when ranks 1-10 were already saved in this directory."""
-    return (results_dir / "fit_summary.csv").exists() and (results_dir / "rank10_patient.csv").exists()
+def decomposition_provenance(path: Path, hospital: str | None, source: Path) -> dict:
+    dependencies = {path, Path(__file__), source}
+    if hospital is not None:
+        dependencies.update((PATIENT_MAP_PATH, PATIENT_PATH))
+    return {"files": {str(item): file_revision(item) for item in dependencies},
+            "cohort": hospital, "ranks": list(RANKS), "seeds": list(SEEDS)}
+
+
+def decomposition_complete(results_dir: Path, provenance: dict) -> bool:
+    """Reuse only a complete sweep of the same input and configuration."""
+    manifest = results_dir / "input_provenance.json"
+    if not manifest.is_file() or json.loads(manifest.read_text()) != provenance:
+        return False
+    summary = results_dir / "fit_summary.csv"
+    return (
+        summary.is_file() and pd.read_csv(summary)["rank"].tolist() == list(RANKS)
+        and (results_dir / "random_starts.csv").is_file()
+        and all((results_dir / f"rank{rank}_{mode}.csv").is_file()
+                for rank in RANKS for mode in ("patient", "variable", "time", "weights"))
+        and (results_dir / "fit_vs_rank.png").is_file()
+        and all((results_dir / f"rank{rank}_factors.png").is_file() for rank in RANKS)
+    )
 
 
 def prepare_imputed(how: str = "mean", new: bool = False) -> Path:
     """Return the completed hourly table written by data_preprocessing.py."""
     path = imputed_table_path(how, new=new)
-    if not imputed_is_current(path, new=new):
+    if not imputed_is_current(path, new=new, require_provenance=True):
         flag = " --new" if new else ""
         raise FileNotFoundError(
             f"{path.name} is not the screened cohort. "
@@ -145,16 +182,43 @@ def reconstruction_diagnostics(array: np.ndarray, model: ttb.ktensor) -> dict[st
     }
 
 
-def fit_cp(tensor: ttb.tensor, rank: int) -> tuple[tuple[ttb.ktensor, float, int], list[float]]:
+def summarize_starts(rank: int, starts: list, best: ttb.ktensor) -> list[dict]:
+    """Compare each start with the selected fit after component matching."""
+    def cosine(left, right):
+        norm = np.outer(np.linalg.norm(left, axis=0), np.linalg.norm(right, axis=0))
+        return np.divide(left.T @ right, norm, out=np.zeros_like(norm), where=norm > 0)
+
+    ref_patient, ref_feature, ref_time = best.factor_matrices
+    rows = []
+    for seed, fit, model in starts:
+        patient, feature, time = model.factor_matrices
+        feature_cosine = abs(cosine(ref_feature, feature))
+        time_cosine = abs(cosine(ref_time, time))
+        left, right = linear_sum_assignment(feature_cosine * time_cosine, maximize=True)
+        patient_correlation = abs(cosine(ref_patient - ref_patient.mean(axis=0), patient - patient.mean(axis=0)))
+        rows.append({
+            "rank": rank, "seed": seed, "fit": fit,
+            "median_feature_cosine_to_best": np.median(feature_cosine[left, right]),
+            "median_time_cosine_to_best": np.median(time_cosine[left, right]),
+            "median_patient_correlation_to_best": np.median(patient_correlation[left, right]),
+        })
+    return rows
+
+
+def fit_cp(tensor: ttb.tensor, rank: int, start_diagnostics: list | None = None) -> tuple[tuple[ttb.ktensor, float, int], list[float]]:
     """Fit CP-ALS from several random starts and keep the best fit."""
-    best, fits = None, []
+    best, fits, starts = None, [], []
     for seed in SEEDS:
         np.random.seed(seed)
         model, _, info = ttb.cp_als(tensor, rank, printitn=0)
         fit = float(info["fit"])
         fits.append(fit)
+        if start_diagnostics is not None:
+            starts.append((seed, fit, model))
         if best is None or fit > best[1]:
             best = (model, fit, seed)
+    if start_diagnostics is not None:
+        start_diagnostics.extend(summarize_starts(rank, starts, best[0]))
     return best, fits
 
 
@@ -246,7 +310,7 @@ def plot_factor_figures(results_dir: Path) -> None:
             if len(labels) > 7:
                 axes[row, 1].tick_params(axis="x", labelrotation=45)
             axes[row, 1].set_ylim(feature_span)
-            axes[row, 2].plot(hours.index.astype(float), hours[name], color=color)
+            axes[row, 2].plot(hours.index.astype(float), hours[name], color=LINE_BLUE)
             axes[row, 2].set_ylim(time_span)
             axes[row, 2].set_xlim(-1, N_HOURS)
         axes[0, 0].set_title("Patient")
@@ -274,7 +338,7 @@ def _padded_span(values: np.ndarray) -> tuple[float, float]:
 def plot_fit(summary: pd.DataFrame, results_dir: Path, title: str | None = None) -> None:
     """Plot the best fit against rank."""
     fig, ax = plt.subplots(figsize=(6, 4))
-    ax.plot(summary["rank"], summary["best_fit"], marker="o")
+    ax.plot(summary["rank"], summary["best_fit"], color=LINE_BLUE, marker="o")
     ax.set_xlabel("Rank")
     ax.set_ylabel("Fit")
     ax.set_xticks(list(RANKS))
@@ -294,18 +358,19 @@ def run_cpd(
     new: bool = False,
     hospital: str | None = None,
 ) -> pd.DataFrame:
-    """Fit ranks 1-10 and save factors, the fit summary, and the plot."""
+    """Fit ranks 1–15 and save factors, the fit summary, and the plot."""
     features = list(NEW_FEATURES if new else FEATURES)
     if results_dir is None:
         results_dir = cpd_results_dir(how, new=new, hospital=hospital)
-    if decomposition_complete(results_dir):
-        print(f"reusing {results_dir}")
-        return pd.read_csv(results_dir / "fit_summary.csv")
     if path is None:
         path = prepare_imputed(how, new=new)
+    provenance = decomposition_provenance(path, hospital, Path(__file__))
+    if decomposition_complete(results_dir, provenance):
+        print(f"reusing {results_dir}")
+        return pd.read_csv(results_dir / "fit_summary.csv")
     results_dir.mkdir(parents=True, exist_ok=True)
-    print(f"aggregation={how} cohort={cohort_name(hospital)}")
-    frame = subset_stays(load_hourly(path, features), hospital)
+    print(f"aggregation={how} cohort={cohort_name(hospital, PATIENT_MAP_PATH)}")
+    frame = subset_stays(load_hourly(path, features), hospital, PATIENT_MAP_PATH)
     ids, array = build_tensor(frame, features)
     tensor = ttb.tensor(array)
     temporal = temporal_diagnostics(array)
@@ -315,8 +380,9 @@ def run_cpd(
     print(f"Temporal variation ratio: {temporal['temporal_variation_ratio']:.4%}")
 
     rows = []
+    starts = []
     for rank in RANKS:
-        (model, fit, seed), fits = fit_cp(tensor, rank)
+        (model, fit, seed), fits = fit_cp(tensor, rank, starts)
         save_factors(model, rank, ids, results_dir, features)
         diagnostics = reconstruction_diagnostics(array, model)
         rows.append(
@@ -340,6 +406,10 @@ def run_cpd(
     summary.to_csv(results_dir / "fit_summary.csv", index=False, float_format=f"%.{DECIMAL_PLACES}f")
     plot_fit(summary, results_dir)
     plot_factor_figures(results_dir)
+    pd.DataFrame(starts).to_csv(results_dir / "random_starts.csv", index=False)
+    if provenance != decomposition_provenance(path, hospital, Path(__file__)):
+        raise RuntimeError("Model inputs changed during fitting")
+    (results_dir / "input_provenance.json").write_text(json.dumps(provenance, indent=2) + "\n")
     print(f"Results saved to {results_dir}")
     return summary
 

@@ -8,30 +8,31 @@ import pandas as pd
 
 PROJECT_DIR = Path(__file__).resolve().parents[2]
 MAP_PATH = PROJECT_DIR / "results" / "hospital_map.csv"
+PATIENT_MAP_PATH = MAP_PATH.with_name("patient_hospital_map.csv")
 PATIENT_PATH = Path.home() / "eICU" / "patient.csv"
 MIN_HOSPITAL_PATIENTS = 100
 MIN_SINGLE_ORGAN = 5
 
 
-def cohort_name(hospital: str | None) -> str:
+def cohort_name(hospital: str | None, map_path: Path = MAP_PATH) -> str:
     """Return ``overall`` or a name listed in the hospital map."""
     if hospital is None:
         return "overall"
-    names = set(pd.read_csv(MAP_PATH)["name"].astype(str))
+    names = set(pd.read_csv(map_path)["name"].astype(str))
     if hospital not in names:
         known = ", ".join(sorted(names, key=lambda name: int(name.split("_")[1])))
-        raise ValueError(f"Unknown hospital {hospital!r}. Names in {MAP_PATH.name}: {known}")
+        raise ValueError(f"Unknown hospital {hospital!r}. Names in {map_path.name}: {known}")
     return hospital
 
 
-def stay_ids(hospital: str | None) -> set[int] | None:
+def stay_ids(hospital: str | None, map_path: Path = MAP_PATH) -> set[int] | None:
     """ICU stays in one mapped hospital. ``None`` means the whole table."""
     if hospital is None:
         return None
-    table = pd.read_csv(MAP_PATH)
+    table = pd.read_csv(map_path)
     matched = table.loc[table["name"].astype(str) == hospital, "hospitalid"]
     if matched.empty:
-        cohort_name(hospital)
+        cohort_name(hospital, map_path)
     hospital_id = int(matched.iloc[0])
     patients = pd.read_csv(PATIENT_PATH, usecols=["patientunitstayid", "hospitalid"])
     chosen = patients.loc[patients["hospitalid"] == hospital_id, "patientunitstayid"]
@@ -40,9 +41,9 @@ def stay_ids(hospital: str | None) -> set[int] | None:
     return set(chosen.astype(int))
 
 
-def subset_stays(frame: pd.DataFrame, hospital: str | None) -> pd.DataFrame:
+def subset_stays(frame: pd.DataFrame, hospital: str | None, map_path: Path = MAP_PATH) -> pd.DataFrame:
     """Keep rows whose stay belongs to this hospital."""
-    chosen = stay_ids(hospital)
+    chosen = stay_ids(hospital, map_path)
     if chosen is None:
         return frame
     selected = frame.loc[frame["patientunitstayid"].isin(chosen)].copy()
@@ -125,12 +126,47 @@ def write_hospital_map(path: Path = MAP_PATH) -> Path:
     return path
 
 
+def patient_hospital_names(results_root: Path) -> list[str]:
+    return pd.read_csv(results_root / PATIENT_MAP_PATH.name)["name"].tolist()
+
+
+def write_patient_hospital_map() -> None:
+    """Keep the soft-clustering IDs and add hospitals with >=100 screened stays."""
+    if __package__:
+        from .data_preprocessing import screened_stay_ids
+    else:
+        from data_preprocessing import screened_stay_ids
+
+    original = pd.read_csv(MAP_PATH)
+    patients = pd.read_csv(PATIENT_PATH, usecols=["patientunitstayid", "hospitalid"])
+    counts = (
+        patients.loc[patients.patientunitstayid.isin(screened_stay_ids(new=True)), "hospitalid"]
+        .value_counts().rename_axis("hospitalid").reset_index(name="n_patients")
+        .sort_values(["n_patients", "hospitalid"], ascending=[False, True])
+    )
+    counts = counts[counts.n_patients.ge(100)]
+    retained = original[["name", "hospitalid"]].merge(counts, on="hospitalid", how="left")
+    additional = counts[~counts.hospitalid.isin(original.hospitalid)].copy()
+    additional.insert(0, "name", [f"hospital_{i}" for i in range(11, 11 + len(additional))])
+    if len(retained) != 10 or not retained.n_patients.notna().all() or len(additional) != 24:
+        raise ValueError("Screened cohort differs from the approved 10 + 24 hospital list")
+    table = pd.concat([retained, additional], ignore_index=True)
+    serialized = table.to_csv(index=False)
+    if not PATIENT_MAP_PATH.exists() or PATIENT_MAP_PATH.read_text() != serialized:
+        temporary = PATIENT_MAP_PATH.with_suffix(".tmp")
+        temporary.write_text(serialized)
+        temporary.replace(PATIENT_MAP_PATH)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--prepare", action="store_true")
+    modes = parser.add_mutually_exclusive_group(required=True)
+    modes.add_argument("--prepare", action="store_true")
+    modes.add_argument("--prepare-patient", action="store_true")
     args = parser.parse_args()
-    if not args.prepare:
-        parser.error("pass --prepare to replace the old hospital map")
+    if args.prepare_patient:
+        write_patient_hospital_map()
+        return
     clear_previous_results()
     write_hospital_map()
 

@@ -34,6 +34,8 @@
 - [x] 完成 mean、median、last 三種 aggregation。
 - [x] 建立 `overall` 與 `hospital_1` 到 `hospital_10` 的 cohort。
 - [x] 建立 [hospital_map.csv](results/hospital_map.csv) 保存 hospital 對照關係。
+- [x] 確認 patient clustering 使用 34 家醫院。這 34 家在 11 變數篩選後各有至少 100 筆 ICU stays，包含原有 10 家和新增 24 家。
+- [ ] 用新版流程產生 `results/patient_hospital_map.csv`。保留原院編號，新增醫院從 `hospital_11` 接續。肝臟、腎臟與肺部 soft clustering 沿用原有 10 家名單。
 
 ### 2. Rank sweep 與 factor 分解
 
@@ -211,3 +213,9 @@ results/patient_clustering/
 ```
 
 目前最重要的原則是：先完成清楚且可解釋的第二層 model selection，再進行 patient clustering；不要把 rank、latent component 和 patient cluster 混為同一件事。
+
+## 新版重跑
+
+前次正式重跑在前處理完成後，透過 Slurm 平行執行分解與 soft clustering。420 組分解完成後，再執行模型選擇與下游分析。此次使用過的提交腳本與日誌已移出專案。
+
+前處理使用入住 ICU 後 0–120 小時的量測、零位移低秩補值，並只對補值格套用硬邊界。診斷可在量測視窗外，視窗內出 ICU 後的資料可納入。舊輸出保存在 Git 忽略的 `results_old/`，新版輸出寫到 `results/`。
