@@ -15,6 +15,7 @@ results/
 /results_old/
 /previous_candidates/
 docs/
+scripts/
 
 # SLURM files
 *.sbatch
