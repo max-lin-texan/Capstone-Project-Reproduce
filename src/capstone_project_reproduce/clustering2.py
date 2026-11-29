@@ -649,7 +649,7 @@ def plot_hospital_cluster_proportion(
     )
     axis.set_ylabel("Patient fraction")
     axis.set_ylim(0, 1)
-    axis.set_title(title)
+    axis.set_title(title, fontsize=19, fontweight="semibold", pad=12)
     handles = [
         Patch(
             facecolor=cluster_color(cluster),
