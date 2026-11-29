@@ -25,3 +25,4 @@ scripts/
 # Other
 secret.md
 /archive/
+node_modules/
