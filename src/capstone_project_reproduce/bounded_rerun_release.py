@@ -212,6 +212,11 @@ def render_clinical(document, items, selected):
                                r"\small Clinical outcomes describe association with the recorded groups." "\n"
                                r"\medskip" "\n" rf"\textbf{{Next:}} {ids or 'No retained candidate'}. "
                                "Detailed clinical trajectory interpretation is pending.\n")
+    count_label = str(len(items))
+    document = re.sub(r"all (?:nine|[0-9]+) selected solutions", f"all {count_label} selected solutions", document)
+    document = re.sub(r"all (?:nine|[0-9]+) solutions", f"all {count_label} solutions", document)
+    document = re.sub(r"the (?:nine|[0-9]+) statistically selected solutions",
+                      f"the {count_label} statistically selected solutions", document)
     return document
 
 
@@ -224,6 +229,40 @@ def image(path, caption):
     return f'<figure><img src="data:image/png;base64,{content}" alt="{title}"><figcaption>{title}</figcaption></figure>'
 
 
+def clinical_association_plot(items):
+    """Compare all statistical finalists on the same clinical association scales."""
+    from matplotlib import pyplot as plt
+
+    measures = ("Admission", "Liver", "Kidney", "Lung", "Mortality")
+    labels = [f"M{item['id']}  {item['candidate'].name}, k={item['candidate'].k}"
+              for item in items]
+    matrices = [np.array([[item["associations"][key][index] for key in MEASURES]
+                          for item in items]) for index in (0, 1)]
+    figure, axes = plt.subplots(1, 2, figsize=(13, max(4, .34 * len(items) + 1.8)),
+                               layout="constrained", sharey=True)
+    for axis, matrix, title in zip(axes, matrices, ("Adjusted mutual information", "Cramér’s V")):
+        finite = matrix[np.isfinite(matrix)]
+        low = min(0., finite.min()) if finite.size else 0.
+        high = max(.001, finite.max()) if finite.size else .001
+        cmap = plt.get_cmap("Blues").copy()
+        cmap.set_bad("#eeeeee")
+        colors = axis.imshow(np.ma.masked_invalid(matrix), aspect="auto", cmap=cmap, vmin=low, vmax=high)
+        axis.set(xticks=range(len(measures)), xticklabels=measures, title=title)
+        axis.tick_params(axis="x", length=0)
+        axis.set_yticks(range(len(labels)), labels=labels)
+        for (row, column), value in np.ndenumerate(matrix):
+            shown = f"{value:.4f}" if np.isfinite(value) else "N/A"
+            axis.text(column, row, shown, ha="center", va="center", fontsize=8,
+                      color="white" if np.isfinite(value) and colors.norm(value) > .63 else "#172638")
+        figure.colorbar(colors, ax=axis, shrink=.72, pad=.02)
+    try:
+        with BytesIO() as buffer:
+            figure.savefig(buffer, format="png", dpi=155)
+            return b64encode(buffer.getvalue()).decode("ascii")
+    finally:
+        plt.close(figure)
+
+
 def render_html(stage, items, selected, models):
     previous = HTML.read_text()
     style = re.search(r"<style>(.*?)</style>", previous, re.S)[1]
@@ -231,7 +270,7 @@ def render_html(stage, items, selected, models):
     clinical_images = [
         f'<article><h3>{escape(item["title"])}</h3>' +
         image(stage/"clinical_validation"/item["relative"]/"clinical_profile.png", "Clinical profile") +
-        "</article>" for item in items
+        "</article>" for item in items if item["id"] in selected
     ]
     galleries, projections = [], {}
     for item in items:
@@ -258,12 +297,20 @@ def render_html(stage, items, selected, models):
 <button data-reset type="button">Reset view</button></div><canvas class="plot" role="img" aria-label="3D PCA embedding"></canvas>
 <div class="legend"></div><script type="application/json">{payload}</script></div>
 <div class="grid">{gallery}</div></article>''')
+    association = (
+        '<figure><img src="data:image/png;base64,' + clinical_association_plot(items)
+        + '" alt="Heatmaps of AMI and Cramér’s V for statistical finalists">'
+          '<figcaption>Darker cells indicate higher association within each panel. '
+          'The two panels have independent scales.</figcaption></figure>'
+        if items else "<p>No candidate passed statistical screening.</p>"
+    )
     fit = image(stage/"model_selection/model_selection_summary.png", "Model selection summary")
     return f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Clustering review</title><style>{style}</style></head><body><main><h1>Clustering review</h1>
 <section><h2>1. Model selection fit</h2>{fit}</section>
-<section><h2>2. Clinical validation</h2>{"".join(clinical_images) or "<p>No candidate passed.</p>"}</section>
-<section><h2>3. Retained solutions</h2>{"".join(galleries) or "<p>No candidate retained.</p>"}</section>
+<section><h2>2. Clinical Association Analysis</h2>{association}</section>
+<section><h2>3. Clinical Validation</h2>{"".join(clinical_images) or "<p>No candidate passed.</p>"}</section>
+<section><h2>4. Retained solutions</h2>{"".join(galleries) or "<p>No candidate retained.</p>"}</section>
 </main><script>{interaction}</script></body></html>'''
 
 

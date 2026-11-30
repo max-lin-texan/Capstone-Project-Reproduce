@@ -149,8 +149,8 @@ def screen(candidates):
     dominated = {}
     for candidate in quality:
         peers = [other.k for other in quality if other.group == candidate.group
-                 and all(x >= y for x, y in zip(other.vector, candidate.vector))
-                 and any(x > y for x, y in zip(other.vector, candidate.vector))]
+                 and all(x >= y for x, y in zip(other.vector[:2], candidate.vector[:2]))
+                 and any(x > y for x, y in zip(other.vector[:2], candidate.vector[:2]))]
         if peers:
             dominated[candidate] = sorted(peers)
     pareto = [c for c in quality if c not in dominated]
