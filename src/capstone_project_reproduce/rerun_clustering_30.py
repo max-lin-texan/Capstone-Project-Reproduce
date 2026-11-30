@@ -117,7 +117,7 @@ def spectral_shard(stage, results, distance, decomposition, neighbors, jobs):
         pickle.dump(result, handle, protocol=pickle.HIGHEST_PROTOCOL)
 
 
-def finish(stage, results, distance, decomposition, jobs):
+def finish(stage, results, distance, decomposition, jobs, *, compare_methods=True):
     model = primary(results, decomposition)
     name = model_label(model)
     ids, components, values = load_factors(results, model)
@@ -142,7 +142,8 @@ def finish(stage, results, distance, decomposition, jobs):
         common_euclidean("Spectral", model, results, root, jobs)
         mean_shift.run_model(algorithm, results, model, jobs)
         common_euclidean("Mean Shift", model, results, root, jobs)
-        compare_selected_methods(algorithm, name)
+        if compare_methods:
+            compare_selected_methods(algorithm, name)
     else:
         cosine.write_common_stability("spectral", output, ids, values, patient_subsamples(ids))
 

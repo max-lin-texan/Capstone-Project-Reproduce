@@ -27,3 +27,5 @@ secret.md
 /archive/
 node_modules/
 /temp_show/
+/results_old2/
+/.bounded-rerun-*/
