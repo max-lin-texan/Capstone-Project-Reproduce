@@ -284,6 +284,9 @@ def plot_profile(
     )
     icd.legend(frameon=False, ncols=3)
     for axis in (mortality, mix, apache, icd):
+        for position in positions[2::2]:
+            axis.axvspan(position - .5, position + .5, color="#dceaf7", alpha=.45, zorder=0)
+        axis.set_xlim(-.5, len(positions) - .5)
         axis.grid(axis="y", alpha=.2)
         axis.set_axisbelow(True)
         axis.tick_params(axis="x", labelsize=8)
